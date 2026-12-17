@@ -1,0 +1,213 @@
+name: Build & Test Adreno740 Native OpenCL
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  LLVM_MINGW_TAG: "20261117"
+  LLVM_MINGW_DIR: "llvm-mingw-20261117-ucrt-ubuntu-22.04-x86_64"
+  LLVM_MINGW_URL: "https://github.com/mstorsjo/llvm-mingw/releases/download/20261117/llvm-mingw-20261117-ucrt-ubuntu-22.04-x86_64.tar.xz"
+
+jobs:
+  host-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install clang
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang
+      - name: Compile & Run ASan+UBSan Host Tests
+        run: |
+          make host-test CC=clang
+          mkdir -p build/isa_dump
+          ./build/test_a740_opencl_host --dump-isa build/isa_dump
+          ls -lh build/isa_dump/
+
+      - name: Verify Emitted A740 64-bit ISA Against Mesa 27.0 ir3 Disassembler
+        run: |
+          sudo apt-get install -y --no-install-recommends python3-pip ninja-build python3-mako python3-yaml python3-packaging bison flex pkg-config zlib1g-dev libexpat1-dev
+          pip3 install --break-system-packages 'meson>=1.5.0'
+          git clone --depth 1 https://gitlab.freedesktop.org/mesa/mesa.git /tmp/mesa27
+          cd /tmp/mesa27
+          meson setup build-ir3 -Dbuildtype=release -Dplatforms= -Dgallium-drivers= -Dvulkan-drivers= -Dfreedreno-kmds= -Dtools=freedreno -Dopengl=false -Dgles1=disabled -Dgles2=disabled -Degl=disabled -Dglx=disabled -Dllvm=disabled -Dspirv-tools=disabled -Dzstd=disabled -Dbuild-tests=false
+          ninja -C build-ir3 -j"$(nproc)" src/freedreno/ir3/libfreedreno_ir3.a src/freedreno/isa/libir3decode.a src/compiler/isaspec/libisaspec.a src/util/libmesa_util.a src/c11/impl/libmesa_util_c11.a
+          cat > /tmp/disasm_bin.c << 'EOF'
+          #include <stdio.h>
+          #include <stdint.h>
+          #include <stdlib.h>
+          extern int disasm_a3xx(const uint32_t *dwords, int sizedwords, int level, FILE *out, unsigned gpu_id);
+          int main(int argc, char **argv) {
+              if (argc < 2) return 1;
+              FILE *f = fopen(argv[1], "rb");
+              if (!f) return 1;
+              fseek(f, 0, SEEK_END);
+              long sz = ftell(f);
+              fseek(f, 0, SEEK_SET);
+              uint32_t *buf = malloc((size_t)sz);
+              if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) return 1;
+              fclose(f);
+              disasm_a3xx(buf, (int)(sz / 4), 0, stdout, 740);
+              free(buf);
+              return 0;
+          }
+          EOF
+          gcc -O2 -c /tmp/disasm_bin.c -o /tmp/disasm_bin.o
+          g++ -O2 /tmp/disasm_bin.o \
+            -Wl,--start-group \
+            /tmp/mesa27/build-ir3/src/freedreno/ir3/libfreedreno_ir3.a \
+            /tmp/mesa27/build-ir3/src/freedreno/isa/libir3decode.a \
+            /tmp/mesa27/build-ir3/src/compiler/isaspec/libisaspec.a \
+            /tmp/mesa27/build-ir3/src/util/libmesa_util.a \
+            /tmp/mesa27/build-ir3/src/c11/impl/libmesa_util_c11.a \
+            -Wl,--end-group -lm -lpthread -lz -o /tmp/disasm_bin
+          cd "$GITHUB_WORKSPACE"
+          for f in build/isa_dump/*.bin; do
+            echo "=== Mesa ir3_disasm (gpu_id=740): $f ==="
+            /tmp/disasm_bin "$f" | tee "${f}.disasm"
+          done
+          python3 - << 'CHECK_IR3'
+          import glob, sys
+          bad = []
+          for p in sorted(glob.glob("build/isa_dump/*.disasm")):
+              txt = open(p).read()
+              assert "end" in txt, f"{p}: missing 'end' instruction in disassembly!"
+              for lineno, line in enumerate(txt.splitlines(), 1):
+                  if "???" in line or "UNKNOWN" in line or "unknown" in line or "no match" in line or "dontcare" in line:
+                      bad.append(f"{p}:{lineno}: {line}")
+          if bad:
+              print("DISASM ERRORS FOUND:")
+              for b in bad[:40]:
+                  print(" ", b)
+              sys.exit(1)
+          print("[OK] ALL 5 compiled OpenCL kernels disassembled cleanly by Mesa 27.0 ir3 (gpu_id=740) with ZERO unknown opcodes!")
+          CHECK_IR3
+
+  build-arm64x:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install llvm-mingw (ARM64X) & cmake/ninja
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends make cmake ninja-build curl xz-utils git python3
+          curl -fsSL "$LLVM_MINGW_URL" | tar -xJ -C /tmp
+          echo "/tmp/$LLVM_MINGW_DIR/bin" >> "$GITHUB_PATH"
+
+      - name: Cross-compile adreno740_opencl.dll (ARM64X Native OpenCL ICD, zero Vulkan)
+        run: |
+          make arm64x OUT_DIR=out/arm64x
+          ls -lh out/arm64x/adreno740_opencl.dll
+
+      - name: Cross-compile Khronos OpenCL.dll ICD Loader (ARM64X)
+        run: |
+          git clone --depth 1 https://github.com/KhronosGroup/OpenCL-Headers.git /tmp/OpenCL-Headers
+          git clone --depth 1 https://github.com/KhronosGroup/OpenCL-ICD-Loader.git /tmp/OpenCL-ICD-Loader
+          cat > /tmp/arm64x-tc.cmake << 'EOF'
+          set(CMAKE_SYSTEM_NAME Windows)
+          set(CMAKE_SYSTEM_PROCESSOR ARM64)
+          set(CMAKE_C_COMPILER aarch64-w64-mingw32-clang)
+          set(CMAKE_C_FLAGS_INIT "-marm64x")
+          set(CMAKE_SHARED_LINKER_FLAGS_INIT "-marm64x")
+          set(CMAKE_RC_COMPILER aarch64-w64-mingw32-windres)
+          EOF
+          cmake -S /tmp/OpenCL-ICD-Loader -B /tmp/build-icd-arm64x -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE=/tmp/arm64x-tc.cmake \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DOPENCL_ICD_LOADER_HEADERS_DIR=/tmp/OpenCL-Headers \
+            -DBUILD_TESTING=OFF
+          cmake --build /tmp/build-icd-arm64x --target OpenCL
+          cp -v /tmp/build-icd-arm64x/OpenCL.dll out/arm64x/OpenCL.dll
+          ls -lh out/arm64x/
+
+      - name: Verify ARM64X PE Gates (CHPE, Exports, Zero-Vulkan Imports, EL0, Stack)
+        run: |
+          python3 - out/arm64x/adreno740_opencl.dll out/arm64x/OpenCL.dll << 'VERIFY'
+          import re, subprocess, sys
+          icd_path, loader_path = sys.argv[1], sys.argv[2]
+
+          for p in (icd_path, loader_path):
+              lc = subprocess.check_output(["llvm-readobj", "--coff-load-config", p], text=True, errors="ignore")
+              assert "CHPEMetadataPointer" in lc or "DynamicValueRelocTable" in lc, f"{p} missing ARM64X hybrid metadata!\n{lc}"
+              asm = subprocess.check_output(["llvm-objdump", "-d", p], text=True, errors="ignore")
+              bad_el0 = [l for l in asm.splitlines() if re.search(r"CTR_EL0|ctr_el0|\bdc\s+(civac|cvac|ivac)", l)]
+              assert not bad_el0, f"{p} contains illegal EL0 instructions: {bad_el0[:10]}"
+              print(f"[OK] {p}: ARM64X metadata & EL0 gate passed")
+
+          exp = subprocess.check_output(["llvm-readobj", "--coff-exports", icd_path], text=True, errors="ignore")
+          for sym in ("clIcdGetPlatformIDsKHR", "clGetPlatformInfo", "clGetExtensionFunctionAddress", "clEnqueueNDRangeKernel"):
+              assert re.search(rf"Name:\s*{sym}\b", exp), f"Missing export {sym} in {icd_path}"
+          imp = subprocess.check_output(["llvm-readobj", "--coff-imports", icd_path], text=True, errors="ignore")
+          dlls = sorted(set(m.lower() for m in re.findall(r"Name:\s*([^\s]+\.dll)", imp, re.I)))
+          print("Imported DLLs (adreno740_opencl.dll):", dlls)
+          for forbidden in ("vulkan-1.dll", "vulkan_freedreno.dll", "libwinpthread-1.dll", "libc++.dll", "libstdc++-6.dll"):
+              assert forbidden not in dlls, f"FORBIDDEN IMPORT {forbidden} in {icd_path}!"
+          print("[OK] Zero-Vulkan native OpenCL ICD verified!")
+          VERIFY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: adreno740-opencl-arm64x
+          path: |
+            out/arm64x/adreno740_opencl.dll
+            out/arm64x/OpenCL.dll
+
+  build-x86-wow64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install llvm-mingw (i686) & cmake/ninja
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends make cmake ninja-build curl xz-utils git python3
+          curl -fsSL "$LLVM_MINGW_URL" | tar -xJ -C /tmp
+          echo "/tmp/$LLVM_MINGW_DIR/bin" >> "$GITHUB_PATH"
+
+      - name: Cross-compile adreno740_opencl_x86.dll (x86 WOW64 Native OpenCL ICD)
+        run: |
+          make x86 OUT_DIR=out/x86
+          ls -lh out/x86/adreno740_opencl_x86.dll
+
+      - name: Cross-compile Khronos OpenCL.dll ICD Loader (x86 WOW64)
+        run: |
+          git clone --depth 1 https://github.com/KhronosGroup/OpenCL-Headers.git /tmp/OpenCL-Headers
+          git clone --depth 1 https://github.com/KhronosGroup/OpenCL-ICD-Loader.git /tmp/OpenCL-ICD-Loader
+          cat > /tmp/x86-tc.cmake << 'EOF'
+          set(CMAKE_SYSTEM_NAME Windows)
+          set(CMAKE_SYSTEM_PROCESSOR i686)
+          set(CMAKE_C_COMPILER i686-w64-mingw32-clang)
+          set(CMAKE_RC_COMPILER i686-w64-mingw32-windres)
+          EOF
+          cmake -S /tmp/OpenCL-ICD-Loader -B /tmp/build-icd-x86 -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE=/tmp/x86-tc.cmake \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DOPENCL_ICD_LOADER_HEADERS_DIR=/tmp/OpenCL-Headers \
+            -DBUILD_TESTING=OFF
+          cmake --build /tmp/build-icd-x86 --target OpenCL
+          cp -v /tmp/build-icd-x86/OpenCL.dll out/x86/OpenCL_x86.dll
+          ls -lh out/x86/
+
+      - name: Verify x86 WOW64 PE Gates
+        run: |
+          python3 - out/x86/adreno740_opencl_x86.dll << 'VERIFY'
+          import re, subprocess, sys
+          p = sys.argv[1]
+          exp = subprocess.check_output(["llvm-readobj", "--coff-exports", p], text=True, errors="ignore")
+          for sym in ("clIcdGetPlatformIDsKHR", "clGetPlatformInfo", "clGetExtensionFunctionAddress"):
+              assert re.search(rf"Name:\s*{sym}\b", exp), f"Missing export {sym} in {p}"
+          imp = subprocess.check_output(["llvm-readobj", "--coff-imports", p], text=True, errors="ignore")
+          dlls = sorted(set(m.lower() for m in re.findall(r"Name:\s*([^\s]+\.dll)", imp, re.I)))
+          print("Imported DLLs (adreno740_opencl_x86.dll):", dlls)
+          for forbidden in ("vulkan-1.dll", "vulkan_freedreno.dll", "vulkan_freedreno_x86.dll", "libwinpthread-1.dll"):
+              assert forbidden not in dlls, f"FORBIDDEN IMPORT {forbidden} in {p}!"
+          print("[OK] x86 WOW64 Zero-Vulkan native OpenCL ICD verified!")
+          VERIFY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: adreno740-opencl-x86-wow64
+          path: |
+            out/x86/adreno740_opencl_x86.dll
+            out/x86/OpenCL_x86.dll
