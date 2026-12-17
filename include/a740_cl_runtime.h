@@ -94,7 +94,7 @@ struct _cl_command_queue {
     cl_device_id                  device;
     cl_command_queue_properties   properties;
     a740_mutex_t                  lock;
-    uint32_t                      last_fence;
+    cl_int                        dispatch_error; /* sticky after failed fence wait */
     bool                          cold_start_emitted;
 };
 
@@ -178,7 +178,6 @@ struct _cl_event {
     cl_command_type               cmd_type;
     _Atomic cl_int                status;
     bool                          is_user_event;
-    uint32_t                      fence;
     uint64_t                      t_queued;
     uint64_t                      t_submit;
     uint64_t                      t_start;

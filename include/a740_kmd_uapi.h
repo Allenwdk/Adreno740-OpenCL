@@ -101,6 +101,18 @@ struct a740_drm_msm_timespec {
     int64_t tv_nsec;
 };
 
+/* MSM ComputeWaitMs expects an absolute performance-counter deadline. */
+static inline struct a740_drm_msm_timespec a740_msm_deadline(uint64_t now_ns, uint64_t timeout_ms) {
+    struct a740_drm_msm_timespec ts;
+    ts.tv_sec = (int64_t)(now_ns / 1000000000ULL + timeout_ms / 1000ULL);
+    ts.tv_nsec = (int64_t)(now_ns % 1000000000ULL + (timeout_ms % 1000ULL) * 1000000ULL);
+    if (ts.tv_nsec >= 1000000000LL) {
+        ts.tv_sec++;
+        ts.tv_nsec -= 1000000000LL;
+    }
+    return ts;
+}
+
 struct a740_drm_msm_param {
     uint32_t pipe;
     uint32_t param;
@@ -238,6 +250,7 @@ typedef struct a740_mock_submit_record {
     uint32_t  fence;
 } a740_mock_submit_record_t;
 
+void a740_mock_fail_next_wait(a740_kmd_dev_t *dev, int error);
 const a740_mock_submit_record_t *a740_mock_last_submit(const a740_kmd_dev_t *dev);
 uint32_t                         a740_mock_submit_count(const a740_kmd_dev_t *dev);
 #endif

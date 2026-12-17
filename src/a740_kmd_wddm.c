@@ -21,6 +21,7 @@ struct a740_kmd_dev {
     uint32_t                  next_handle;
     uint64_t                  next_va;
     uint32_t                  next_fence;
+    int                       next_wait_error;
     uint32_t                  submit_count;
     a740_mock_submit_record_t last_submit;
 };
@@ -126,8 +127,14 @@ int a740_kmd_submit_ib(a740_kmd_dev_t *dev,
 }
 
 int a740_kmd_wait_fence(a740_kmd_dev_t *dev, uint32_t fence, uint64_t timeout_ms) {
-    (void)dev; (void)fence; (void)timeout_ms;
-    return 0;
+    (void)fence; (void)timeout_ms;
+    int error = dev->next_wait_error;
+    dev->next_wait_error = 0;
+    return error;
+}
+
+void a740_mock_fail_next_wait(a740_kmd_dev_t *dev, int error) {
+    dev->next_wait_error = error;
 }
 
 const a740_mock_submit_record_t *a740_mock_last_submit(const a740_kmd_dev_t *dev) {
@@ -171,7 +178,10 @@ typedef struct _A740_KMT_OPENADAPTERFROMHDC {
 } A740_KMT_OPENADAPTERFROMHDC;
 
 typedef struct _A740_KMT_CREATEDEVICE {
-    D3DKMT_HANDLE hAdapter;
+    union {
+        D3DKMT_HANDLE hAdapter;
+        VOID         *pAdapter;
+    };
     UINT          Flags;
     D3DKMT_HANDLE hDevice;
     VOID         *pCommandBuffer;
@@ -181,6 +191,10 @@ typedef struct _A740_KMT_CREATEDEVICE {
     VOID         *pPatchLocationList;
     UINT          PatchLocationListSize;
 } A740_KMT_CREATEDEVICE;
+
+_Static_assert(offsetof(A740_KMT_CREATEDEVICE, Flags) == sizeof(void *), "D3DKMT_CREATEDEVICE.Flags");
+_Static_assert(offsetof(A740_KMT_CREATEDEVICE, hDevice) == sizeof(void *) + sizeof(UINT), "D3DKMT_CREATEDEVICE.hDevice");
+_Static_assert(sizeof(A740_KMT_CREATEDEVICE) == (sizeof(void *) == 8 ? 64 : 36), "D3DKMT_CREATEDEVICE size");
 
 typedef struct _A740_KMT_DESTROYDEVICE {
     D3DKMT_HANDLE hDevice;
@@ -430,17 +444,22 @@ int a740_kmd_get_info(a740_kmd_dev_t *dev, a740_kmd_info_t *out) {
     return 0;
 }
 
+/* Match KeQueryPerformanceCounter in the KMD, not the GPU timestamp domain. */
+static uint64_t qpc_now_ns(void) {
+    LARGE_INTEGER freq, cnt;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&cnt);
+    if (freq.QuadPart <= 0) return 0;
+    return (uint64_t)((double)cnt.QuadPart * 1e9 / (double)freq.QuadPart);
+}
+
 uint64_t a740_kmd_get_timestamp_ns(a740_kmd_dev_t *dev) {
     uint64_t ticks = 0;
     if (dev && kmd_get_param(dev, A740_MSM_PARAM_TIMESTAMP, &ticks) == 0 && ticks > 0) {
         /* SM8550 always-on QTimer runs at 19.2 MHz -> ns = ticks * 1000 / 19.2 */
         return (ticks * 125ULL) / 24ULL * 10ULL;
     }
-    LARGE_INTEGER freq, cnt;
-    QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&cnt);
-    if (freq.QuadPart <= 0) return 0;
-    return (uint64_t)((double)cnt.QuadPart * 1e9 / (double)freq.QuadPart);
+    return qpc_now_ns();
 }
 
 int a740_kmd_bo_alloc(a740_kmd_dev_t *dev, uint64_t size, uint32_t flags, a740_kmd_bo_t *out_bo) {
@@ -521,8 +540,7 @@ int a740_kmd_bo_cpu_prep(a740_kmd_dev_t *dev, a740_kmd_bo_t *bo, uint32_t op, ui
     memset(&cp, 0, sizeof(cp));
     cp.handle = bo->handle;
     cp.op = op;
-    cp.timeout.tv_sec = (int64_t)(timeout_ms / 1000ULL);
-    cp.timeout.tv_nsec = (int64_t)((timeout_ms % 1000ULL) * 1000000ULL);
+    cp.timeout = a740_msm_deadline(qpc_now_ns(), timeout_ms);
     return kmd_escape(dev, A740_DRM_COMMAND_BASE + A740_DRM_MSM_GEM_CPU_PREP, &cp, sizeof(cp));
 }
 
@@ -585,8 +603,7 @@ int a740_kmd_wait_fence(a740_kmd_dev_t *dev, uint32_t fence, uint64_t timeout_ms
     memset(&wf, 0, sizeof(wf));
     wf.fence = fence;
     wf.queueid = dev->submitqueue_id;
-    wf.timeout.tv_sec = (int64_t)(timeout_ms / 1000ULL);
-    wf.timeout.tv_nsec = (int64_t)((timeout_ms % 1000ULL) * 1000000ULL);
+    wf.timeout = a740_msm_deadline(qpc_now_ns(), timeout_ms);
     return kmd_escape(dev, A740_DRM_COMMAND_BASE + A740_DRM_MSM_WAIT_FENCE, &wf, sizeof(wf));
 }
 

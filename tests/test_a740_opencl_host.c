@@ -41,6 +41,28 @@ static void dump_isa_file(const char *dir, const char *name, const uint64_t *wor
     fclose(f);
 }
 
+static bool has_odd_parity(uint32_t bits) {
+    unsigned ones = 0;
+    while (bits) {
+        ones += bits & 1u;
+        bits >>= 1;
+    }
+    return (ones & 1u) != 0;
+}
+
+static void verify_packet_headers(void) {
+    /* SET_MODE, EXEC_CS and WAIT_FOR_IDLE from the failed vector dispatch. */
+    assert(a740_pm4_type7_hdr(0x63u, 1u) == 0x70e30001u);
+    assert(a740_pm4_type7_hdr(0x33u, 4u) == 0x70b30004u);
+    assert(a740_pm4_type7_hdr(0x26u, 0u) == 0x70268000u);
+    for (uint32_t i = 0; i <= 0x3ffffu; ++i) {
+        uint32_t h4 = a740_pm4_type4_hdr(i, i & 0x7fu);
+        uint32_t h7 = a740_pm4_type7_hdr(i & 0x7fu, i & 0x7fffu);
+        assert(has_odd_parity(h4 & 0xffu) && has_odd_parity((h4 >> 8) & 0xfffffu));
+        assert(has_odd_parity(h7 & 0xffffu) && has_odd_parity((h7 >> 16) & 0xffu));
+    }
+}
+
 static void verify_pm4_compute_ib(const a740_mock_submit_record_t *rec) {
     assert(rec != NULL);
     assert(rec->ib_dwords != NULL);
@@ -60,6 +82,8 @@ static void verify_pm4_compute_ib(const a740_mock_submit_record_t *rec) {
         uint32_t hdr = rec->ib_dwords[i];
         uint32_t type = hdr >> 28;
         if (type == 7u) {
+            assert(has_odd_parity(hdr & 0xffffu));
+            assert(has_odd_parity((hdr >> 16) & 0xffu));
             uint32_t op = (hdr >> 16) & 0x7Fu;
             uint32_t cnt = hdr & 0x7FFFu;
             assert(i + 1u + cnt <= rec->ib_len);
@@ -91,6 +115,8 @@ static void verify_pm4_compute_ib(const a740_mock_submit_record_t *rec) {
             }
             i += 1u + cnt;
         } else if (type == 4u) {
+            assert(has_odd_parity(hdr & 0xffu));
+            assert(has_odd_parity((hdr >> 8) & 0xfffffu));
             uint32_t cnt = hdr & 0x7Fu;
             assert(i + 1u + cnt <= rec->ib_len);
             i += 1u + cnt;
@@ -110,6 +136,9 @@ static void verify_pm4_compute_ib(const a740_mock_submit_record_t *rec) {
 }
 
 int main(int argc, char **argv) {
+    verify_packet_headers();
+    struct a740_drm_msm_timespec deadline = a740_msm_deadline(3600900000000ULL, 30250ULL);
+    assert(deadline.tv_sec == 3631 && deadline.tv_nsec == 150000000);
     const char *dump_dir = NULL;
     if (argc >= 3 && strcmp(argv[1], "--dump-isa") == 0) {
         dump_dir = argv[2];
@@ -422,6 +451,25 @@ int main(int argc, char **argv) {
     ((pfn_rel_m2)img_out->dispatch->clReleaseMemObject)(img_out);
     ((pfn_rel_smp)smp->dispatch->clReleaseSampler)(smp);
     printf("[PASS] 7. Native Adreno 740 PM4 compute + Image2D/Sampler/UAV dispatch validation\n");
+
+    /* A failed wait must not return a completed event or allow stale readback. */
+    typedef cl_int (CL_API_CALL *pfn_finish)(cl_command_queue);
+    typedef void *(CL_API_CALL *pfn_map_buffer)(cl_command_queue, cl_mem, cl_bool, cl_map_flags,
+                                                size_t, size_t, cl_uint, const cl_event *, cl_event *, cl_int *);
+    cl_event failed_event = NULL;
+    a740_mock_fail_next_wait(dev->kmd, -110);
+    assert(((pfn_finish)q->dispatch->clFinish)(q) == CL_SUCCESS); /* no second wait */
+    assert(((pfn_ndrange)q->dispatch->clEnqueueNDRangeKernel)(q, k_add, 1, NULL, gws, lws, 0, NULL, &failed_event) == CL_OUT_OF_RESOURCES);
+    assert(failed_event == NULL);
+    assert(((pfn_finish)q->dispatch->clFinish)(q) == CL_OUT_OF_RESOURCES);
+    host_out[0] = -999.0f;
+    assert(((pfn_read)q->dispatch->clEnqueueReadBuffer)(q, buf_c, CL_TRUE, 0, sizeof(host_out), host_out, 0, NULL, NULL) == CL_OUT_OF_RESOURCES);
+    assert(host_out[0] == -999.0f);
+    assert(((pfn_map_buffer)q->dispatch->clEnqueueMapBuffer)(q, buf_c, CL_TRUE, CL_MAP_READ, 0, sizeof(host_out), 0, NULL, NULL, &err) == NULL);
+    assert(err == CL_OUT_OF_RESOURCES);
+    assert(((pfn_ndrange)q->dispatch->clEnqueueNDRangeKernel)(q, k_add, 1, NULL, gws, lws, 0, NULL, NULL) == CL_OUT_OF_RESOURCES);
+    assert(a740_mock_submit_count(dev->kmd) == 3u);
+    printf("[PASS] 7c. Fence timeout propagates through enqueue, finish, read and map\n");
 
     /* Cleanup */
     typedef cl_int (CL_API_CALL *pfn_rel_ev)(cl_event);

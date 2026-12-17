@@ -157,7 +157,7 @@ static inline uint32_t a740_pm4_odd_parity(uint32_t v) {
     v ^= v >> 8;
     v ^= v >> 4;
     v &= 0xFu;
-    return (0x6996u >> v) & 1u;
+    return (0x9669u >> v) & 1u;
 }
 
 static inline uint32_t a740_pm4_type4_hdr(uint32_t reg, uint32_t count) {

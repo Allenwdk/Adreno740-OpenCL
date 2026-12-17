@@ -163,11 +163,6 @@ static cl_int wait_event_list(cl_uint n, const cl_event *list) {
     for (cl_uint i = 0; i < n; i++) {
         cl_event ev = list[i];
         if (!ev || ev->magic != A740_CL_MAGIC_EVENT) return CL_INVALID_EVENT_WAIT_LIST;
-        if (ev->queue && ev->fence) {
-            a740_kmd_wait_fence(ev->queue->device->kmd, ev->fence, 30000ULL);
-            ev->fence = 0;
-            event_complete(ev, CL_COMPLETE);
-        }
         cl_int st = atomic_load(&ev->status);
         if (st < 0) return CL_EXEC_STATUS_ERROR_FOR_EVENTS_IN_WAIT_LIST;
     }
@@ -598,7 +593,6 @@ cl_int CL_API_CALL a740_clRetainCommandQueue(cl_command_queue q) {
 cl_int CL_API_CALL a740_clReleaseCommandQueue(cl_command_queue q) {
     if (!q || q->magic != A740_CL_MAGIC_QUEUE) return CL_INVALID_COMMAND_QUEUE;
     if (atomic_fetch_sub(&q->refcnt, 1) == 1) {
-        if (q->last_fence) a740_kmd_wait_fence(q->device->kmd, q->last_fence, 30000ULL);
         a740_mutex_destroy(&q->lock);
         a740_clReleaseContext(q->context);
         q->magic = 0;
@@ -619,19 +613,22 @@ cl_int CL_API_CALL a740_clGetCommandQueueInfo(cl_command_queue q, cl_command_que
     }
 }
 
-cl_int CL_API_CALL a740_clFlush(cl_command_queue q) {
-    if (!q || q->magic != A740_CL_MAGIC_QUEUE) return CL_INVALID_COMMAND_QUEUE;
-    return CL_SUCCESS;
-}
-
 cl_int CL_API_CALL a740_clFinish(cl_command_queue q) {
     if (!q || q->magic != A740_CL_MAGIC_QUEUE) return CL_INVALID_COMMAND_QUEUE;
+    /* Synchronous dispatch holds this lock through the only fence wait. */
     a740_mutex_lock(&q->lock);
-    uint32_t f = q->last_fence;
-    q->last_fence = 0;
+    cl_int rc = q->dispatch_error;
     a740_mutex_unlock(&q->lock);
-    if (f) a740_kmd_wait_fence(q->device->kmd, f, 30000ULL);
-    return CL_SUCCESS;
+    return rc;
+}
+
+cl_int CL_API_CALL a740_clFlush(cl_command_queue q) {
+    return a740_clFinish(q);
+}
+
+static cl_int wait_queue(cl_command_queue q, cl_uint n, const cl_event *list) {
+    cl_int rc = wait_event_list(n, list);
+    return rc == CL_SUCCESS ? a740_clFinish(q) : rc;
 }
 
 /* =========================================================================
@@ -1508,9 +1505,8 @@ cl_int CL_API_CALL a740_clEnqueueReadBuffer(cl_command_queue q, cl_mem buffer, c
     if (!q || q->magic != A740_CL_MAGIC_QUEUE) return CL_INVALID_COMMAND_QUEUE;
     if (!buffer || buffer->magic != A740_CL_MAGIC_MEM) return CL_INVALID_MEM_OBJECT;
     if (!ptr || offset + size > buffer->size) return CL_INVALID_VALUE;
-    cl_int wrc = wait_event_list(n_wait, wait_list);
+    cl_int wrc = wait_queue(q, n_wait, wait_list);
     if (wrc != CL_SUCCESS) return wrc;
-    a740_clFinish(q);
 
     cl_event ev = event ? event_create(q->context, q, CL_COMMAND_READ_BUFFER, false) : NULL;
     size_t root_off = 0;
@@ -1530,9 +1526,8 @@ cl_int CL_API_CALL a740_clEnqueueWriteBuffer(cl_command_queue q, cl_mem buffer, 
     if (!q || q->magic != A740_CL_MAGIC_QUEUE) return CL_INVALID_COMMAND_QUEUE;
     if (!buffer || buffer->magic != A740_CL_MAGIC_MEM) return CL_INVALID_MEM_OBJECT;
     if (!ptr || offset + size > buffer->size) return CL_INVALID_VALUE;
-    cl_int wrc = wait_event_list(n_wait, wait_list);
+    cl_int wrc = wait_queue(q, n_wait, wait_list);
     if (wrc != CL_SUCCESS) return wrc;
-    a740_clFinish(q);
 
     cl_event ev = event ? event_create(q->context, q, CL_COMMAND_WRITE_BUFFER, false) : NULL;
     size_t root_off = 0;
@@ -1552,9 +1547,8 @@ cl_int CL_API_CALL a740_clEnqueueCopyBuffer(cl_command_queue q, cl_mem src_buffe
     if (!src_buffer || src_buffer->magic != A740_CL_MAGIC_MEM || !dst_buffer || dst_buffer->magic != A740_CL_MAGIC_MEM)
         return CL_INVALID_MEM_OBJECT;
     if (src_offset + size > src_buffer->size || dst_offset + size > dst_buffer->size) return CL_INVALID_VALUE;
-    cl_int wrc = wait_event_list(n_wait, wait_list);
+    cl_int wrc = wait_queue(q, n_wait, wait_list);
     if (wrc != CL_SUCCESS) return wrc;
-    a740_clFinish(q);
 
     cl_event ev = event ? event_create(q->context, q, CL_COMMAND_COPY_BUFFER, false) : NULL;
     size_t soff = 0, doff = 0;
@@ -1578,9 +1572,8 @@ cl_int CL_API_CALL a740_clEnqueueFillBuffer(cl_command_queue q, cl_mem buffer, c
     if (!buffer || buffer->magic != A740_CL_MAGIC_MEM) return CL_INVALID_MEM_OBJECT;
     if (!pattern || pattern_size == 0 || (size % pattern_size) != 0 || offset + size > buffer->size)
         return CL_INVALID_VALUE;
-    cl_int wrc = wait_event_list(n_wait, wait_list);
+    cl_int wrc = wait_queue(q, n_wait, wait_list);
     if (wrc != CL_SUCCESS) return wrc;
-    a740_clFinish(q);
 
     cl_event ev = event ? event_create(q->context, q, CL_COMMAND_FILL_BUFFER, false) : NULL;
     size_t roff = 0;
@@ -1603,9 +1596,8 @@ void *CL_API_CALL a740_clEnqueueMapBuffer(cl_command_queue q, cl_mem buffer, cl_
     if (!q || q->magic != A740_CL_MAGIC_QUEUE) { if (errcode_ret) *errcode_ret = CL_INVALID_COMMAND_QUEUE; return NULL; }
     if (!buffer || buffer->magic != A740_CL_MAGIC_MEM) { if (errcode_ret) *errcode_ret = CL_INVALID_MEM_OBJECT; return NULL; }
     if (offset + size > buffer->size) { if (errcode_ret) *errcode_ret = CL_INVALID_VALUE; return NULL; }
-    cl_int wrc = wait_event_list(n_wait, wait_list);
+    cl_int wrc = wait_queue(q, n_wait, wait_list);
     if (wrc != CL_SUCCESS) { if (errcode_ret) *errcode_ret = wrc; return NULL; }
-    a740_clFinish(q);
 
     cl_event ev = event ? event_create(q->context, q, CL_COMMAND_MAP_BUFFER, false) : NULL;
     size_t roff = 0;
@@ -1625,7 +1617,7 @@ cl_int CL_API_CALL a740_clEnqueueUnmapMemObject(cl_command_queue q, cl_mem memob
     (void)mapped_ptr;
     if (!q || q->magic != A740_CL_MAGIC_QUEUE) return CL_INVALID_COMMAND_QUEUE;
     if (!memobj || memobj->magic != A740_CL_MAGIC_MEM) return CL_INVALID_MEM_OBJECT;
-    cl_int wrc = wait_event_list(n_wait, wait_list);
+    cl_int wrc = wait_queue(q, n_wait, wait_list);
     if (wrc != CL_SUCCESS) return wrc;
 
     cl_event ev = event ? event_create(q->context, q, CL_COMMAND_UNMAP_MEM_OBJECT, false) : NULL;
@@ -1663,6 +1655,8 @@ static uint32_t cl_image_fmt_to_a740_fmt6(const cl_image_format *fmt) {
     return A740_FMT6_8_8_8_8_UNORM;
 }
 
+cl_int CL_API_CALL a740_clReleaseEvent(cl_event ev);
+
 /* Native Adreno 740 PM4 Compute Dispatch (Zero Vulkan!) */
 cl_int CL_API_CALL a740_clEnqueueNDRangeKernel(cl_command_queue q, cl_kernel k, cl_uint work_dim,
                                                const size_t *global_work_offset,
@@ -1672,7 +1666,7 @@ cl_int CL_API_CALL a740_clEnqueueNDRangeKernel(cl_command_queue q, cl_kernel k, 
     if (!q || q->magic != A740_CL_MAGIC_QUEUE) return CL_INVALID_COMMAND_QUEUE;
     if (!k || k->magic != A740_CL_MAGIC_KERNEL) return CL_INVALID_KERNEL;
     if (work_dim < 1u || work_dim > 3u || !global_work_size) return CL_INVALID_WORK_DIMENSION;
-    cl_int wrc = wait_event_list(n_wait, wait_list);
+    cl_int wrc = wait_queue(q, n_wait, wait_list);
     if (wrc != CL_SUCCESS) return wrc;
 
     const a740_cl_compiled_kernel_t *ck = &k->program->compiled.kernels[k->kernel_index];
@@ -1832,14 +1826,8 @@ cl_int CL_API_CALL a740_clEnqueueNDRangeKernel(cl_command_queue q, cl_kernel k, 
         return CL_OUT_OF_RESOURCES;
     }
 
-    a740_mutex_lock(&q->lock);
-    bool need_cold = !q->cold_start_emitted;
-    q->cold_start_emitted = true;
-    a740_mutex_unlock(&q->lock);
-
     a740_cs_dispatch_desc_t desc;
     memset(&desc, 0, sizeof(desc));
-    desc.emit_cold_start = need_cold;
     desc.shader_va = shader_bo->gpu_va;
     desc.shader_size_bytes = ck->isa_word_count * (uint32_t)sizeof(uint64_t);
     desc.full_regs = ck->full_regs;
@@ -1865,35 +1853,37 @@ cl_int CL_API_CALL a740_clEnqueueNDRangeKernel(cl_command_queue q, cl_kernel k, 
     desc.const_dword_count = desc.constlen_vec4s * 4u;
 
     a740_pm4_buf_t pm4 = { (uint32_t *)cmd_bo.cpu_ptr, 1024u, 0u };
-    a740_kmd_bo_cpu_prep(q->device->kmd, &cmd_bo, A740_MSM_PREP_WRITE, 5000ULL);
-    int em_rc = a740_pm4_emit_compute_dispatch(&pm4, &desc);
-    a740_kmd_bo_cpu_fini(q->device->kmd, &cmd_bo);
-    if (em_rc != 0) {
-        a740_kmd_bo_free(q->device->kmd, &cmd_bo);
-        if (has_descs) a740_kmd_bo_free(q->device->kmd, &desc_bo);
-        return CL_OUT_OF_RESOURCES;
-    }
-
     cl_event ev = event ? event_create(q->context, q, CL_COMMAND_NDRANGE_KERNEL, false) : NULL;
-    if (ev) ev->t_submit = a740_cl_now_ns();
-
-    uint32_t fence = 0;
-    int sub_rc = a740_kmd_submit_ib(q->device->kmd, &cmd_bo, 0u, pm4.len * 4u, bo_refs, nr_refs, &fence);
-    if (sub_rc != 0) {
-        a740_kmd_bo_free(q->device->kmd, &cmd_bo);
-        if (has_descs) a740_kmd_bo_free(q->device->kmd, &desc_bo);
-        if (ev) { event_complete(ev, CL_OUT_OF_RESOURCES); *event = ev; }
-        return CL_OUT_OF_RESOURCES;
+    cl_int rc = CL_OUT_OF_RESOURCES;
+    a740_mutex_lock(&q->lock);
+    if (q->dispatch_error != CL_SUCCESS) goto done;
+    if (event && !ev) {
+        rc = CL_OUT_OF_HOST_MEMORY;
+        goto done;
     }
+    desc.emit_cold_start = !q->cold_start_emitted;
+    if (a740_kmd_bo_cpu_prep(q->device->kmd, &cmd_bo, A740_MSM_PREP_WRITE, 5000ULL) != 0) goto done;
+    int em_rc = a740_pm4_emit_compute_dispatch(&pm4, &desc);
+    if (a740_kmd_bo_cpu_fini(q->device->kmd, &cmd_bo) != 0 || em_rc != 0) goto done;
 
-    a740_kmd_wait_fence(q->device->kmd, fence, 30000ULL);
+    if (ev) ev->t_submit = a740_cl_now_ns();
+    uint32_t fence = 0;
+    if (a740_kmd_submit_ib(q->device->kmd, &cmd_bo, 0u, pm4.len * 4u, bo_refs, nr_refs, &fence) != 0) goto done;
+    if (a740_kmd_wait_fence(q->device->kmd, fence, 30000ULL) != 0) {
+        /* Completion is unknown. Reject further commands and stale readback on this queue. */
+        q->dispatch_error = CL_OUT_OF_RESOURCES;
+        goto done;
+    }
+    q->cold_start_emitted = true;
+    rc = CL_SUCCESS;
+done:
+    a740_mutex_unlock(&q->lock);
     a740_kmd_bo_free(q->device->kmd, &cmd_bo);
     if (has_descs) a740_kmd_bo_free(q->device->kmd, &desc_bo);
-
-    a740_mutex_lock(&q->lock);
-    q->last_fence = fence;
-    a740_mutex_unlock(&q->lock);
-
+    if (rc != CL_SUCCESS) {
+        if (ev) a740_clReleaseEvent(ev);
+        return rc;
+    }
     if (ev) {
         event_complete(ev, CL_COMPLETE);
         *event = ev;
@@ -1909,7 +1899,7 @@ cl_int CL_API_CALL a740_clEnqueueTask(cl_command_queue q, cl_kernel k,
 
 cl_int CL_API_CALL a740_clEnqueueMarkerWithWaitList(cl_command_queue q, cl_uint n_wait, const cl_event *wait_list, cl_event *event) {
     if (!q || q->magic != A740_CL_MAGIC_QUEUE) return CL_INVALID_COMMAND_QUEUE;
-    cl_int wrc = wait_event_list(n_wait, wait_list);
+    cl_int wrc = wait_queue(q, n_wait, wait_list);
     if (wrc != CL_SUCCESS) return wrc;
     if (event) {
         cl_event ev = event_create(q->context, q, CL_COMMAND_MARKER, false);
@@ -1921,9 +1911,8 @@ cl_int CL_API_CALL a740_clEnqueueMarkerWithWaitList(cl_command_queue q, cl_uint 
 
 cl_int CL_API_CALL a740_clEnqueueBarrierWithWaitList(cl_command_queue q, cl_uint n_wait, const cl_event *wait_list, cl_event *event) {
     if (!q || q->magic != A740_CL_MAGIC_QUEUE) return CL_INVALID_COMMAND_QUEUE;
-    cl_int wrc = wait_event_list(n_wait, wait_list);
+    cl_int wrc = wait_queue(q, n_wait, wait_list);
     if (wrc != CL_SUCCESS) return wrc;
-    a740_clFinish(q);
     if (event) {
         cl_event ev = event_create(q->context, q, CL_COMMAND_BARRIER, false);
         event_complete(ev, CL_COMPLETE);
@@ -2057,9 +2046,8 @@ cl_int CL_API_CALL a740_clEnqueueReadBufferRect(cl_command_queue q, cl_mem buf, 
     if (!q || q->magic != A740_CL_MAGIC_QUEUE) return CL_INVALID_COMMAND_QUEUE;
     if (!buf || buf->magic != A740_CL_MAGIC_MEM) return CL_INVALID_MEM_OBJECT;
     if (!boff || !hoff || !reg || !ptr) return CL_INVALID_VALUE;
-    cl_int wrc = wait_event_list(nw, wl);
+    cl_int wrc = wait_queue(q, nw, wl);
     if (wrc != CL_SUCCESS) return wrc;
-    a740_clFinish(q);
     if (brp == 0) brp = reg[0];
     if (bsp == 0) bsp = reg[1] * brp;
     if (hrp == 0) hrp = reg[0];
@@ -2088,9 +2076,8 @@ cl_int CL_API_CALL a740_clEnqueueWriteBufferRect(cl_command_queue q, cl_mem buf,
     if (!q || q->magic != A740_CL_MAGIC_QUEUE) return CL_INVALID_COMMAND_QUEUE;
     if (!buf || buf->magic != A740_CL_MAGIC_MEM) return CL_INVALID_MEM_OBJECT;
     if (!boff || !hoff || !reg || !ptr) return CL_INVALID_VALUE;
-    cl_int wrc = wait_event_list(nw, wl);
+    cl_int wrc = wait_queue(q, nw, wl);
     if (wrc != CL_SUCCESS) return wrc;
-    a740_clFinish(q);
     if (brp == 0) brp = reg[0];
     if (bsp == 0) bsp = reg[1] * brp;
     if (hrp == 0) hrp = reg[0];
