@@ -15,6 +15,9 @@
 #ifdef A740_CL_MOCK_KMD
 
 #include <time.h>
+#ifdef _WIN32
+#include <malloc.h>
+#endif
 
 struct a740_kmd_dev {
     a740_kmd_info_t           info;
@@ -58,7 +61,11 @@ int a740_kmd_get_info(a740_kmd_dev_t *dev, a740_kmd_info_t *out) {
 uint64_t a740_kmd_get_timestamp_ns(a740_kmd_dev_t *dev) {
     (void)dev;
     struct timespec ts;
+#ifdef _WIN32
+    timespec_get(&ts, TIME_UTC);
+#else
     clock_gettime(CLOCK_MONOTONIC, &ts);
+#endif
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
@@ -66,7 +73,12 @@ int a740_kmd_bo_alloc(a740_kmd_dev_t *dev, uint64_t size, uint32_t flags, a740_k
     if (!dev || !out_bo || size == 0) return -1;
     uint64_t aligned = (size + 4095ULL) & ~4095ULL;
     void *ptr = NULL;
+#ifdef _WIN32
+    ptr = _aligned_malloc((size_t)aligned, 4096);
+    if (!ptr) return -1;
+#else
     if (posix_memalign(&ptr, 4096, (size_t)aligned) != 0 || !ptr) return -1;
+#endif
     memset(ptr, 0, (size_t)aligned);
     memset(out_bo, 0, sizeof(*out_bo));
     out_bo->handle = dev->next_handle++;
@@ -78,10 +90,21 @@ int a740_kmd_bo_alloc(a740_kmd_dev_t *dev, uint64_t size, uint32_t flags, a740_k
     return 0;
 }
 
+int a740_kmd_bo_alloc_at(a740_kmd_dev_t *dev, uint64_t size, uint32_t flags, uint64_t va, a740_kmd_bo_t *out_bo) {
+    if (!dev || !va || va + 4096ULL != dev->next_va) return -1;
+    if (a740_kmd_bo_alloc(dev, size, flags, out_bo)) return -1;
+    out_bo->gpu_va = va;
+    return 0;
+}
+
 void a740_kmd_bo_free(a740_kmd_dev_t *dev, a740_kmd_bo_t *bo) {
     (void)dev;
     if (!bo) return;
+#ifdef _WIN32
+    _aligned_free(bo->cpu_ptr);
+#else
     free(bo->cpu_ptr);
+#endif
     memset(bo, 0, sizeof(*bo));
 }
 
@@ -463,7 +486,11 @@ uint64_t a740_kmd_get_timestamp_ns(a740_kmd_dev_t *dev) {
 }
 
 int a740_kmd_bo_alloc(a740_kmd_dev_t *dev, uint64_t size, uint32_t flags, a740_kmd_bo_t *out_bo) {
-    if (!dev || !out_bo || size == 0) return -1;
+    return a740_kmd_bo_alloc_at(dev, size, flags, 0, out_bo);
+}
+
+int a740_kmd_bo_alloc_at(a740_kmd_dev_t *dev, uint64_t size, uint32_t flags, uint64_t va, a740_kmd_bo_t *out_bo) {
+    if (!dev || !out_bo || size == 0 || size > A740_GEM_MAX_BYTES || (va & 4095ULL)) return -1;
     uint64_t aligned = (size + 4095ULL) & ~4095ULL;
     memset(out_bo, 0, sizeof(*out_bo));
 
@@ -482,8 +509,20 @@ int a740_kmd_bo_alloc(a740_kmd_dev_t *dev, uint64_t size, uint32_t flags, a740_k
     struct a740_drm_msm_gem_info gi;
     memset(&gi, 0, sizeof(gi));
     gi.handle = gn.handle;
+    /* Only softpin a newly created object, before mapping or submitting it.
+     * A collision fails the allocation. Never use an unverified adjacency. */
+    if (va) {
+        gi.info = A740_MSM_INFO_SET_IOVA;
+        gi.value = va;
+        if (kmd_escape(dev, A740_DRM_COMMAND_BASE + A740_DRM_MSM_GEM_INFO, &gi, sizeof(gi)) != 0) {
+            struct a740_drm_gem_close gc = { gn.handle, 0 };
+            kmd_escape(dev, TOPAZGPU_NR_GEM_CLOSE, &gc, sizeof(gc));
+            return -1;
+        }
+        gi.value = 0;
+    }
     gi.info = A740_MSM_INFO_GET_IOVA;
-    if (kmd_escape(dev, A740_DRM_COMMAND_BASE + A740_DRM_MSM_GEM_INFO, &gi, sizeof(gi)) != 0 || !gi.value) {
+    if (kmd_escape(dev, A740_DRM_COMMAND_BASE + A740_DRM_MSM_GEM_INFO, &gi, sizeof(gi)) != 0 || !gi.value || (va && gi.value != va)) {
         struct a740_drm_gem_close gc = { gn.handle, 0 };
         kmd_escape(dev, TOPAZGPU_NR_GEM_CLOSE, &gc, sizeof(gc));
         return -1;
@@ -563,7 +602,7 @@ int a740_kmd_submit_ib(a740_kmd_dev_t *dev,
     uint32_t total_bos = 1u + nr_bo_refs;
     struct a740_drm_msm_gem_submit_bo *bos =
         (struct a740_drm_msm_gem_submit_bo *)calloc(total_bos, sizeof(*bos));
-    if (!bos) return -1;
+    if (!bos) return -12; /* local allocation failure, not a failed escape */
 
     bos[0].handle = cmd_bo->handle;
     bos[0].flags = A740_MSM_SUBMIT_BO_READ;

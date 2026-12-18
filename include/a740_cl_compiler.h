@@ -17,7 +17,7 @@ extern "C" {
 #define A740_CL_MAX_ARGS         32u
 #define A740_CL_MAX_NAME_LEN     128u
 #define A740_CL_BINARY_MAGIC     0x4C433741u /* 'A7CL' */
-#define A740_CL_BINARY_VERSION   2u
+#define A740_CL_BINARY_VERSION   7u /* enum and aggregate layouts, vector masks and cast precedence */
 
 typedef enum a740_cl_arg_kind {
     A740_ARG_GLOBAL_PTR   = 0,
@@ -62,6 +62,10 @@ typedef struct a740_cl_compiled_kernel {
     uint32_t            num_uav;            /* bound SP_CS_UAV slots */
     uint32_t            reqd_wg_size[3];    /* 0 if unspecified */
     bool                uses_barrier;
+    struct {
+        uint32_t address, filter;
+        bool normalized;
+    } inline_samplers[16]; /* filter == 0 for host-bound sampler slots */
 
     /* Native A740 64-bit ISA binary (padded to 128-byte icache blocks) */
     uint64_t           *isa_words;

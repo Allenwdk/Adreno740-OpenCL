@@ -69,6 +69,8 @@ struct _cl_device_id {
     a740_kmd_dev_t               *kmd;
     a740_kmd_info_t               kmd_info;
     a740_mutex_t                  lock;
+    uint32_t                      active_contexts; /* protected by lock */
+    _Atomic bool                  lost; /* queues share one WDDM device */
     uint64_t                      global_mem_size;
     uint64_t                      max_alloc_size;
 };
@@ -110,6 +112,8 @@ struct _cl_mem {
     cl_mem                        parent;     /* non-NULL for sub-buffer */
     size_t                        offset;     /* byte offset into parent */
     a740_kmd_bo_t                 bo;         /* GPU BO (for root buffers/images) */
+    a740_kmd_bo_t                 tail;       /* optional contiguous GPU extension */
+    struct a740_map              *maps;
     bool                          owns_bo;
     cl_uint                       map_count;
     /* Image metadata (when type != CL_MEM_OBJECT_BUFFER) */
@@ -152,7 +156,6 @@ struct _cl_program {
 typedef struct a740_kernel_arg_val {
     bool        is_set;
     cl_mem      mem_obj;
-    uint64_t    svm_ptr;
     cl_sampler  sampler;
     size_t      local_size;
     uint8_t     scalar_bytes[64];
@@ -165,6 +168,7 @@ struct _cl_kernel {
     _Atomic int32_t               refcnt;
     cl_program                    program;
     uint32_t                      kernel_index;
+    _Atomic bool                  traced_group;
     a740_kernel_arg_val_t         arg_vals[A740_CL_MAX_ARGS];
     a740_mutex_t                  lock;
 };

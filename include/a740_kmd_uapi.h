@@ -28,6 +28,9 @@ extern "C" {
 #define TOPAZGPU_NR_MUNMAP               0x1002u
 #define TOPAZGPU_NR_GET_MEM_STATS        0x1006u
 
+/* Adreno740.sys msm.c GemNew: limit per allocation, independent of UMA budget. */
+#define A740_GEM_MAX_BYTES               0x20000000ULL
+
 #define A740_DRM_COMMAND_BASE            0x40u
 #define A740_DRM_MSM_GET_PARAM           0x00u
 #define A740_DRM_MSM_SET_PARAM           0x01u
@@ -60,6 +63,10 @@ extern "C" {
 
 #define A740_MSM_INFO_GET_OFFSET         0x00u
 #define A740_MSM_INFO_GET_IOVA           0x01u
+
+#define A740_MSM_INFO_SET_IOVA           0x04u
+/* Two GEM objects at adjacent addresses. Limit the tail to 64 MiB. */
+#define A740_CL_MAX_BUFFER_BYTES         (A740_GEM_MAX_BYTES + (64ULL << 20))
 
 #define A740_MSM_PREP_READ               0x01u
 #define A740_MSM_PREP_WRITE              0x02u
@@ -227,6 +234,7 @@ int             a740_kmd_get_info(a740_kmd_dev_t *dev, a740_kmd_info_t *out);
 uint64_t        a740_kmd_get_timestamp_ns(a740_kmd_dev_t *dev);
 
 int  a740_kmd_bo_alloc(a740_kmd_dev_t *dev, uint64_t size, uint32_t flags, a740_kmd_bo_t *out_bo);
+int  a740_kmd_bo_alloc_at(a740_kmd_dev_t *dev, uint64_t size, uint32_t flags, uint64_t va, a740_kmd_bo_t *out_bo);
 void a740_kmd_bo_free(a740_kmd_dev_t *dev, a740_kmd_bo_t *bo);
 int  a740_kmd_bo_cpu_prep(a740_kmd_dev_t *dev, a740_kmd_bo_t *bo, uint32_t op, uint64_t timeout_ms);
 int  a740_kmd_bo_cpu_fini(a740_kmd_dev_t *dev, a740_kmd_bo_t *bo);

@@ -135,7 +135,355 @@ static void verify_pm4_compute_ib(const a740_mock_submit_record_t *rec) {
     assert(saw_wfi);
 }
 
+static void test_packed_vectors(void) {
+    a740_cl_compiled_program_t prog = {0};
+    const char *src =
+        "kernel void packed(global uint *out) {"
+        " uint i = get_global_id(0); short2 x = as_short2(i);"
+        " ushort2 u = as_ushort2(i); char4 b = as_char4(as_int(x));"
+        " uchar4 c = as_uchar4(as_uint(u)); short2 y = x*x+x;"
+        " out[i] = as_uint(y) ^ as_uint(b) ^ as_uint(c); }";
+    assert(a740_cl_compile_source(src, "", &prog) == 0);
+    assert(prog.num_kernels == 1 && prog.kernels[0].isa_word_count > 0);
+    a740_cl_compiled_program_free(&prog);
+    memset(&prog, 0, sizeof(prog));
+    assert(a740_cl_compile_source("kernel void bad() { short2 x = as_short2((ulong)1); }", "", &prog) != 0);
+    a740_cl_compiled_program_free(&prog);
+    puts("[PASS] Packed byte/short vector compilation and width checks");
+}
+
+static void test_register_indexing(void) {
+    const char *src =
+        "kernel void reg(global uint *out) { uint i=get_global_id(0);"
+        " uint4 lanes=(uint4)(0,0,i,7); uint temp[2];"
+        " temp[0]=lanes[0]; temp[1]=lanes[2]; lanes[1]=temp[1]+7;"
+        " temp[i&1]=lanes[i&3]; out[i]=temp[i&1]+lanes[1]; }";
+    a740_cl_compiled_program_t prog = {0};
+    assert(a740_cl_compile_source(src, "", &prog) == 0);
+    const a740_cl_compiled_kernel_t *k = &prog.kernels[0];
+    unsigned stores = 0;
+    for (uint32_t i = 0; i < k->isa_word_count; ++i) {
+        uint64_t word = k->isa_words[i];
+        if ((word >> 61) != 6u) continue;
+        unsigned op = (word >> 54) & 31u;
+        assert(op != 0); /* no LDG, even though lanes[0:1] are zero */
+        if (op == 3u) ++stores;
+    }
+    assert(stores == 1);
+    a740_cl_compiled_program_free(&prog);
+    const char *bad[] = {
+        "kernel void bad(global uint *o){uint x=0; o[0]=x[0];}",
+        "kernel void bad(global uint *o){uint4 x=(uint4)(0); o[0]=x[4];}",
+        "kernel void bad(global uint *o){uint x[65]; o[0]=x[get_local_id(0)];}",
+        "kernel void bad(global uint *o){uint x[512]; o[0]=x[0];}",
+        "kernel void bad(){local float a[8193];}",
+        "kernel void bad(global uint *o){o[0]=missing_builtin(1);}"
+    };
+    for (unsigned i = 0; i < sizeof(bad)/sizeof(bad[0]); ++i) {
+        memset(&prog, 0, sizeof(prog));
+        assert(a740_cl_compile_source(bad[i], "", &prog) != 0);
+        assert(prog.build_log && *prog.build_log);
+        a740_cl_compiled_program_free(&prog);
+    }
+    char many[4096] = "kernel void many(global uint *o){uint x=0;";
+    for (int i = 0; i < 200; i++) strcat(many, "x=x+1;");
+    strcat(many, "o[0]=x;}");
+    memset(&prog, 0, sizeof(prog));
+    assert(a740_cl_compile_source(many, "", &prog) == 0);
+    assert(prog.kernels[0].full_regs < 10);
+    a740_cl_compiled_program_free(&prog);
+    puts("[PASS] Register indexing, invalid operands and temporary register reuse");
+}
+
+static void test_compute_features(void) {
+    const char *src =
+        "uint fetch(global uint *p){return p[0];}"
+        "kernel void conv(global uint *out){ uint i=get_global_id(0);"
+        "global uint *p=(global uint*)out+i; uint x=fetch(p+1);"
+        "uint a[2][2]={{1,2},{3}}; uint b[2]={9};"
+        "float4 f=convert_float4((uint4)(a[0][i&1],b[1],3,4)); out[i]=convert_uint(f.x); }"
+        "kernel void tile(global float *out){ local float tmp[8][16];"
+        "uint i=get_local_id(0); tmp[i][1]=1.0f; out[i]=tmp[i][1]; }"
+        "kernel void img(read_only image2d_t src, sampler_t given, global float4 *out){"
+        "const sampler_t smp=CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP_TO_EDGE | CLK_FILTER_NEAREST;"
+        "out[0]=read_imagef(src,smp,(int2)(1,2)); }";
+    a740_cl_compiled_program_t p = {0}, copy = {0};
+    int rc = a740_cl_compile_source(src, "", &p);
+    if (rc) fprintf(stderr, "%s\n", p.build_log);
+    assert(!rc && p.num_kernels == 3);
+    assert(p.kernels[1].static_local_bytes == 512);
+    assert(p.kernels[2].num_samp == 2 && p.kernels[2].num_args == 3);
+    assert(!p.kernels[2].inline_samplers[0].filter);
+    uint8_t *binary = NULL; size_t bytes = 0;
+    assert(!a740_cl_serialize_program(&p, &binary, &bytes));
+    assert(!a740_cl_deserialize_program(binary, bytes, &copy));
+    assert(!copy.kernels[2].inline_samplers[1].normalized);
+    assert(copy.kernels[2].inline_samplers[1].address == CL_ADDRESS_CLAMP_TO_EDGE);
+    assert(copy.kernels[2].inline_samplers[1].filter == CL_FILTER_NEAREST);
+    free(binary);
+    a740_cl_compiled_program_free(&p);
+    a740_cl_compiled_program_free(&copy);
+    const char *bad[] = {
+        "kernel void bad(global uint *p){global uint *q=(global uint*)0;}",
+        "kernel void bad(local uint *p){global uint *q=(global uint*)p;}",
+        "kernel void bad(){uint t[2]={1,2,3};}",
+        "kernel void bad(){uint t[1][2]={{1,2,3}};}",
+        "kernel void bad(){local float t[64][256];}",
+        "kernel void bad(){float4 t=convert_float4(1);}",
+        "kernel void bad(){sampler_t s=CLK_NORMALIZED_COORDS_FALSE|CLK_ADDRESS_REPEAT|CLK_FILTER_NEAREST;}"
+    };
+    for (unsigned i=0; i<sizeof(bad)/sizeof(bad[0]); ++i) {
+        assert(a740_cl_compile_source(bad[i], "", &p) != 0);
+        a740_cl_compiled_program_free(&p);
+    }
+    puts("[PASS] Vector conversions, rectangular arrays, initializers and inline samplers");
+}
+
+static void test_compiler_regressions(void) {
+    const char *src =
+        "constant int steps[]={-1,0,1,2}; void add(private int *p,int v){*p+=v;}"
+        "kernel void calc(global uchar4 *dst, global uint *count, global const float4 *src){"
+        " uint i=get_global_id(0); int v=steps[i&3]; add(&v,1);"
+        " float4 x=tanh(src[i].wxyz); int4 y=convert_int4(clamp(x,0.0f,1.0f));"
+        " dst[i]=convert_uchar4(y); uint n=atomic_inc(&count[0]); count[i+1]=n+v; }";
+    a740_cl_compiled_program_t p = {0};
+    assert(a740_cl_compile_source(src, "", &p) == 0);
+    const a740_cl_compiled_kernel_t *k = &p.kernels[0];
+    unsigned stores = 0, adds = 0;
+    for (uint32_t i = 0; i < k->isa_word_count; i++) {
+        uint64_t w = k->isa_words[i];
+        if ((w >> 61) != 6) continue;
+        unsigned op = (w >> 54) & 31;
+        if (op == 16) ++adds;
+        if (op != 3) continue;
+        ++stores;
+        assert(i+1 < k->isa_word_count);
+        assert((k->isa_words[i+1] & (1ULL << 44)) != 0); /* (ss) before reuse */
+    }
+    assert(stores == 2 && adds == 1);
+    a740_cl_compiled_program_free(&p);
+    const char *bad[] = {
+        "kernel void k(global uint *p){atomic_inc(p,1);}",
+        "kernel void k(global uint *p){atomic_unknown(p,1);}",
+        "kernel void k(constant uint *p){atomic_inc(&p[0]);}",
+        "kernel void k(global const uint *p){atomic_inc(p);}",
+        "constant int a[2]={1,2}; kernel void k(){a[0]=1;}",
+        "constant int a[2]={1,2}; kernel void k(){int x=a[2];}",
+        "void f(global uint *p){*p=2;} kernel void k(){uint a=0; f(&a);}",
+        "kernel void k(){int4 x=convert_int4(1);}",
+        "kernel void k(){int2 x=(int2)(1); int y=x.z;}"
+    };
+    for (size_t i = 0; i < sizeof(bad)/sizeof(bad[0]); ++i) {
+        assert(a740_cl_compile_source(bad[i], "", &p) != 0);
+        assert(p.build_log && *p.build_log);
+        a740_cl_compiled_program_free(&p);
+    }
+    puts("[PASS] Array, private pointer, vector, atomic and store synchronization checks");
+}
+
+static a740_cl_compiled_program_t compile_one_kernel(const char *src) {
+    a740_cl_compiled_program_t p = {0};
+    int rc = a740_cl_compile_source(src, "", &p);
+    if (rc) fprintf(stderr, "%s\n%s\n", src, p.build_log ? p.build_log : "No build log");
+    assert(!rc && p.num_kernels == 1);
+    assert(p.kernels[0].isa_words && p.kernels[0].isa_word_count);
+    return p;
+}
+
+static void test_vector_arguments_and_temporaries(void) {
+    a740_cl_compiled_program_t p = compile_one_kernel(
+        "kernel void blend(global uint *dst, uchar3 rgb, float8 v, short3 offsets) {"
+        " dst[0]=rgb.z+convert_uint(v.s6)+offsets.y; }");
+    const a740_cl_compiled_kernel_t *k = &p.kernels[0];
+    assert(k->num_args == 4);
+    assert(k->args[1].kind == A740_ARG_VECTOR && k->args[1].size_bytes == 4);
+    assert(k->args[2].kind == A740_ARG_VECTOR && k->args[2].size_bytes == 32);
+    assert(k->args[3].kind == A740_ARG_VECTOR && k->args[3].size_bytes == 8);
+    a740_cl_compiled_program_free(&p);
+
+    /* Reuse dead temporaries inside one expression to stay below the register limit. */
+    char chain[256] = "kernel void lut(global uint *p){uint i=get_global_id(0);uint4 c=(uint4)(i);uint4 y=c";
+    for (unsigned i = 0; i < 24; ++i) strcat(chain, "+c*2u");
+    strcat(chain, ";p[i]=y.x;}");
+    p = compile_one_kernel(chain);
+    assert(p.kernels[0].full_regs < 48);
+    a740_cl_compiled_program_free(&p);
+
+    assert(a740_cl_compile_source("kernel void bad(unknown_type x){}", "", &p) != 0);
+    assert(p.build_log && strstr(p.build_log, "invalid parameter type") && strstr(p.build_log, "#1 near 'unknown_type'"));
+    a740_cl_compiled_program_free(&p);
+    puts("[PASS] Vector argument sizes, parameter diagnostics and long vector expressions");
+}
+
+static void test_kernel_language_features(void) {
+    const char *good[] = {
+        "uint get(global const uint p[], uint i);kernel void arr(global uint *p){p[0]=get(p,1u);}"
+        "uint get(global const uint p[], uint i){return p[i];}",
+        "typedef struct {uint a;uint b;} Pair;kernel void arg(Pair pair,global uint *p){p[0]=pair.b;}",
+        "kernel void wide(float16 a,global uint *p){uint16 b=convert_uint16(a);p[0]=b.sF;}",
+        "uint adjust(uint x); kernel void face(global uint *p){p[0]=adjust(1);}"
+        "uint adjust(uint x){return x+3;}",
+        "typedef struct {float theta; float rho;} Line;"
+        "kernel void lines(global float *p){Line l;l.theta=1.25f;p[0]=l.theta;}",
+        "typedef struct {uint rho; uint theta;} Line;"
+        "void bump(Line *p){p->theta+=3u;} Line copy(Line l){bump(&l);return l;}"
+        "kernel void lines(global Line *p){Line l=p[0];p[1]=copy(l);}",
+        "constant int2 table[]={(int2)(3,4),(int2)(-1,0)};"
+        "kernel void circle(global int *p){uint i=get_global_id(0);p[i]=table[i&1u].y;}",
+        "constant short grid[][2]={{-19,5},{7},{0,-4},{6,8},};"
+        "constant int2 pairs[4]={{0,-3},(int2)(4),(int2){5,6}};"
+        "int2 fetch(uint i){return pairs[i&3u];}"
+        "kernel void grid_read(global int *p){uint i=get_global_id(0);int2 t=fetch(i);"
+        " p[i]=grid[i&3u][i&1u]+t.x+t.y+sizeof(grid);}",
+        "kernel void brightness(global float *p){p[0]=native_powr(2.0f,0.5f);}",
+        "kernel void rays(global float *p){p[0]=tan(1.0f);}",
+        "kernel void speed(global float *p){p[0]=length((float3)(1,2,3));}",
+        "kernel void angles(global float2 *p){float2 a=p[0];float2 b=tan(a);"
+        " p[1]=native_powr(a,b);p[2]=(float2)(powr(a.x,0.5f),distance(a,b));}"
+    };
+    for (size_t i = 0; i < sizeof(good)/sizeof(good[0]); ++i) {
+        a740_cl_compiled_program_t p = compile_one_kernel(good[i]);
+        a740_cl_compiled_program_free(&p);
+    }
+    const char *bad[] = {
+        "typedef struct {uint theta;} Line; kernel void k(global Line *p){p[0].phi=1;}",
+        "typedef struct {uint theta;} Line; kernel void k(global const Line *p){p[1].theta=1;}",
+        "typedef struct {uint theta;} Line; kernel void k(global const Line *p){p[1]=p[0];}",
+        "typedef struct {uint theta;} Line; kernel void k(){Line l={1,2};}",
+        "typedef struct {uint theta;} Line; kernel void k(){const Line l={1};l.theta=2;}",
+        "typedef struct {uint theta;} Line; typedef struct {uint theta;} Other;"
+        "kernel void k(global Line *p){Other o;p[0]=o;}",
+        "typedef struct {uint theta;} Line; void f(const Line *p){p->theta=8;}"
+        "kernel void k(){Line l={1};f(&l);}",
+        "constant int2 a[1]={{1,2},{3,4}}; kernel void k(){}",
+        "constant short a[][2]={{1,2,3}}; kernel void k(){}",
+        "constant int2 a[]={{1,2}}; kernel void k(){int x=a[1].x;}",
+        "kernel void k(global uint *p){",
+        "kernel void k(global uint **p){}",
+        "kernel void k(global uint8 *p){uint8 q=p[0];}",
+        "kernel void k(global uint8 *p,uint8 q){p[0]=q;}",
+        "kernel void k(uint8 v){uint s=v.s8;}",
+        "kernel void k(){tan();}",
+        "kernel void k(){length();}",
+        "kernel void k(){powr(1.0f);}",
+        "kernel void k(){float4 x=(float4)(1);float2 y=(float2)(1);float4 z=native_powr(x,y);}",
+        "kernel void k(global float *x){float y=length(x);}",
+        "kernel void k(){float4 x=(float4)(1);float2 y=(float2)(1);float z=distance(x,y);}"
+    };
+    for (size_t i = 0; i < sizeof(bad)/sizeof(bad[0]); ++i) {
+        a740_cl_compiled_program_t p = {0};
+        int rc = a740_cl_compile_source(bad[i], "", &p);
+        if (!rc) fprintf(stderr, "Unexpectedly compiled %s\n", bad[i]);
+        assert(rc && p.build_log && *p.build_log);
+        a740_cl_compiled_program_free(&p);
+    }
+    puts("[PASS] Forward declarations, structure fields, constant tables and math builtins");
+}
+
+static void test_program_declarations(void) {
+    a740_cl_compiled_program_t p = compile_one_kernel(
+        "enum Op { ZERO, MASK=1<<2, NEXT, }; typedef enum { NEG=-2, INC } Mode;"
+        "kernel void apply(global int *out, int a, int b, int c, int d, int e, int f,"
+        "                  const enum Op op, Mode mode){out[0]=(op==NEXT && mode==INC) ? a : b;}");
+    const a740_cl_compiled_kernel_t *k = &p.kernels[0];
+    assert(k->num_args == 9);
+    for (unsigned i = 7; i < 9; ++i) {
+        assert(k->args[i].kind == A740_ARG_SCALAR_32 && k->args[i].size_bytes == 4);
+        assert(k->args[i].const_dwords == 1 && k->args[i].const_scalar == k->args[i-1].const_scalar + 1);
+    }
+    assert(!strcmp(k->args[7].type_name, "enum Op") && !strcmp(k->args[8].type_name, "Mode"));
+    assert(k->args[7].type_qual & CL_KERNEL_ARG_TYPE_CONST);
+    a740_cl_compiled_program_free(&p);
+
+    p = compile_one_kernel(
+        "struct Sample {uint2 points[3]; uint weight;};"
+        "struct Sample adjust(struct Sample s){s.points[2].y+=s.weight;return s;}"
+        "kernel void update(struct Sample arg, global uint *out){"
+        " struct Sample r=adjust(arg);out[0]=r.points[2].y;}");
+    /* The uint2 array aligns to 8 bytes, and the 4-byte tail requires padding. */
+    assert(p.kernels[0].args[0].size_bytes == 32 && p.kernels[0].args[0].const_dwords == 8);
+    a740_cl_compiled_program_free(&p);
+
+    p = compile_one_kernel(
+        "const sampler_t edge=CLK_NORMALIZED_COORDS_FALSE|CLK_ADDRESS_CLAMP_TO_EDGE|CLK_FILTER_NEAREST;"
+        "kernel void sample(read_only image2d_t img, sampler_t given, global float4 *out){"
+        " out[0]=read_imagef(img,edge,(int2)(1,1));}");
+    k = &p.kernels[0];
+    assert(k->num_samp == 2 && !k->inline_samplers[0].filter);
+    assert(!k->inline_samplers[1].normalized && k->inline_samplers[1].address == CL_ADDRESS_CLAMP_TO_EDGE);
+    assert(k->inline_samplers[1].filter == CL_FILTER_NEAREST);
+    a740_cl_compiled_program_free(&p);
+    puts("[PASS] Enum ABI, record array layout, struct returns and program samplers");
+}
+
+static void test_vector_math_and_subscripts(void) {
+    const char *good[] = {
+        "constant int val[1]={5};int getv(){return val[0];}kernel void k(global int *p){int val=7;p[0]=getv();}",
+        "const sampler_t s=CLK_NORMALIZED_COORDS_FALSE|CLK_ADDRESS_CLAMP_TO_EDGE|CLK_FILTER_NEAREST;"
+        "float4 sample_at(read_only image2d_t img){return read_imagef(img,s,(int2)(0));}"
+        "kernel void k(read_only image2d_t img,global float4 *p){uint s=3;p[0]=sample_at(img);}",
+        "float4 scale(float4 v,float4 weight){return v*weight;}"
+        "kernel void k(global float4 *out){float4 v=scale((float4)(3.0f),0.25f);out[0]=v;}",
+        "kernel void k(global float4 *p){float4 a=p[0],b=p[1];a.yzw=a.xyz;"
+        " float3 c=normalize(cross(a.xyz,b.xyz));p[2].xyz=select(c,b.zyx,c<0.0f);}",
+        "kernel void k(global float *p){float x=p[0],y=p[1];p[2]=select(atan2(x,y),acos(y),x<y);}",
+        "kernel void k(global float2 *p){float2 v=mix(p[0],p[1],0.5f);"
+        " p[2]=ldexp(pow(v,2.0f),(int2)(-1,2));}",
+        "kernel void k(global float2 *p){uint i=get_local_id(0);float2 pair[2]={p[0],p[1]};"
+        " p[i+2]=fast_normalize(pair[i&1u]);}",
+        "kernel void k(global const uchar *p,global int *out){uint i=get_local_id(0);"
+        " int values[64]={0};values[i&63u]=(int)p[i];out[i]=values[i&63u];}",
+        "kernel void k(global const short *a,global char *b){uint i=get_global_id(0);"
+        " global const short *s=&a[i+1];b[i]=(char)((int)s[-1]>>1);}"
+    };
+    for (size_t i = 0; i < sizeof(good)/sizeof(good[0]); ++i) {
+        a740_cl_compiled_program_t p = compile_one_kernel(good[i]);
+        a740_cl_compiled_program_free(&p);
+    }
+    const char *bad[] = {
+        "int getv(){return caller;}kernel void k(global int *p){int caller=42;p[0]=getv();}",
+        "float4 getv(float2 x){return x;}kernel void k(global float4 *p){p[0]=getv((float2)(1.0f));}",
+        "kernel void k(enum Missing x){}",
+        "enum A { DUP, DUP };kernel void k(){}",
+        "enum A { FIRST=2147483647, NEXT };kernel void k(){}",
+        "enum A { FIRST=1<<32 };kernel void k(){}",
+        "enum A { FIRST };kernel void k(){FIRST=42;}",
+        "struct S{int x[2];};kernel void k(global struct S *p){p[0].x[2]=3;}",
+        "struct S{int x[2];};kernel void k(global struct S *p,uint i){p[0].x[i]=3;}",
+        "const sampler_t s=CLK_NORMALIZED_COORDS_FALSE|CLK_ADDRESS_REPEAT|CLK_FILTER_NEAREST;kernel void k(){}",
+        "float one(float4 x){return x.x;} kernel void k(float2 q){one(q);}",
+        "kernel void k(float4 a,float3 b){cross(a,b);}",
+        "kernel void k(int4 x){normalize(x);}",
+        "kernel void k(float3 x){select(x,x,1);}",
+        "kernel void k(){select(1,2,0.5f);}",
+        "kernel void k(){atan2(1.0f);}",
+        "kernel void k(){acos();}",
+        "kernel void k(){ldexp(1.0f,0.5f);}",
+        "kernel void k(float2 x,float4 y){mix(x,y,0.5f);}",
+        "kernel void k(float2 x,float4 y){pow(x,y);}",
+        "kernel void k(){float4 v=(float4)(1.0f);v.xx=(float2)(2.0f);}",
+        "kernel void k(uint i){float2 a[17];float2 x=a[i];}",
+        "kernel void k(){uint a[64];int x=(int)a[64];}"
+    };
+    for (size_t i = 0; i < sizeof(bad)/sizeof(bad[0]); ++i) {
+        a740_cl_compiled_program_t p = {0};
+        int rc = a740_cl_compile_source(bad[i], "", &p);
+        if (!rc || !p.build_log || !*p.build_log) fprintf(stderr, "Expected diagnostic for %s\n", bad[i]);
+        assert(rc && p.build_log && *p.build_log);
+        a740_cl_compiled_program_free(&p);
+    }
+    puts("[PASS] Vector math, swizzles, scalar broadcasts, cast precedence and subscript bounds");
+}
+
 int main(int argc, char **argv) {
+    test_program_declarations();
+    test_vector_math_and_subscripts();
+    test_vector_arguments_and_temporaries();
+    test_kernel_language_features();
+    test_compiler_regressions();
+    test_compute_features();
+    test_register_indexing();
+    test_packed_vectors();
     verify_packet_headers();
     struct a740_drm_msm_timespec deadline = a740_msm_deadline(3600900000000ULL, 30250ULL);
     assert(deadline.tv_sec == 3631 && deadline.tv_nsec == 150000000);
@@ -189,6 +537,13 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 64; i++) { host_a[i] = (float)i; host_b[i] = (float)(i * 2); host_out[i] = 0.0f; }
 
     typedef cl_mem (CL_API_CALL *pfn_create_buf)(cl_context, cl_mem_flags, size_t, void *, cl_int *);
+    cl_ulong max_alloc = 0;
+    assert(((pfn_get_dev_info)dev->dispatch->clGetDeviceInfo)(dev, CL_DEVICE_MAX_MEM_ALLOC_SIZE,
+           sizeof(max_alloc), &max_alloc, NULL) == CL_SUCCESS);
+    assert(max_alloc == (576ULL << 20));
+    assert(((pfn_create_buf)ctx->dispatch->clCreateBuffer)(ctx, CL_MEM_READ_WRITE,
+           (size_t)max_alloc + 1u, NULL, &err) == NULL && err == CL_INVALID_BUFFER_SIZE);
+    puts("[PASS] OpenCL allocation ceiling (512 MiB head + 64 MiB tail)");
     cl_mem buf_a = ((pfn_create_buf)ctx->dispatch->clCreateBuffer)(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, sizeof(host_a), host_a, &err);
     assert(err == CL_SUCCESS && buf_a != NULL);
     cl_mem buf_b = ((pfn_create_buf)ctx->dispatch->clCreateBuffer)(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, sizeof(host_b), host_b, &err);
@@ -359,7 +714,7 @@ int main(int argc, char **argv) {
     cl_program prog2 = ((pfn_prog_bin)ctx->dispatch->clCreateProgramWithBinary)(ctx, 1, &dev, &bin_sz, (const unsigned char **)bins_arr, &bin_status, &err);
     assert(err == CL_SUCCESS && bin_status == CL_SUCCESS && prog2 != NULL);
     assert(prog2->compiled.num_kernels == 9u);
-    free(bin_buf);
+
     printf("[PASS] 5. A7CL Program Binary serialization round-trip (%zu B)\n", bin_sz);
 
     /* 6. SPIR-V IL Program Compilation (real OpFunction + OpAccessChain + OpLoad + OpFAdd + OpStore) */
@@ -411,6 +766,25 @@ int main(int argc, char **argv) {
     size_t lws[1] = { 64u };
     cl_event ev = NULL;
     typedef cl_int (CL_API_CALL *pfn_ndrange)(cl_command_queue, cl_kernel, cl_uint, const size_t *, const size_t *, const size_t *, cl_uint, const cl_event *, cl_event *);
+    pfn_ndrange enqueue = (pfn_ndrange)q->dispatch->clEnqueueNDRangeKernel;
+    pfn_set_arg bind_arg = (pfn_set_arg)k_add->dispatch->clSetKernelArg;
+    assert(bind_arg(k_add, 0, sizeof(cl_mem), &img) == CL_INVALID_MEM_OBJECT);
+    assert(bind_arg(k_add, 3, 1, &n_val) == CL_INVALID_ARG_SIZE);
+    assert(k_add->arg_vals[0].mem_obj == buf_a && k_add->arg_vals[3].scalar_size == sizeof(n_val));
+    size_t wrong = 32, huge = SIZE_MAX;
+    assert(enqueue(q, k_add, 1, NULL, gws, &wrong, 0, NULL, NULL) == CL_INVALID_WORK_GROUP_SIZE);
+    assert(enqueue(q, k_add, 1, NULL, gws, &huge, 0, NULL, NULL) == CL_INVALID_WORK_ITEM_SIZE);
+    assert(enqueue(q, k_add, 1, &huge, gws, lws, 0, NULL, NULL) == CL_INVALID_GLOBAL_OFFSET);
+    uint64_t va = buf_a->bo.gpu_va;
+    buf_a->bo.gpu_va = 0;
+    assert(enqueue(q, k_add, 1, NULL, gws, lws, 0, NULL, NULL) == CL_INVALID_MEM_OBJECT);
+    buf_a->bo.gpu_va = va;
+    cl_ulong caps = 1;
+    assert(((pfn_get_dev_info)dev->dispatch->clGetDeviceInfo)(dev, CL_DEVICE_SVM_CAPABILITIES, sizeof(caps), &caps, NULL) == CL_SUCCESS && !caps);
+    typedef cl_int (CL_API_CALL *pfn_svm_arg)(cl_kernel, cl_uint, const void *);
+    assert(((pfn_svm_arg)k_add->dispatch->clSetKernelArgSVMPointer)(k_add, 0, host_a) == CL_INVALID_OPERATION);
+    assert(a740_mock_submit_count(dev->kmd) == 0u);
+    puts("[PASS] Invalid arguments, missing mappings and work sizes rejected before submit");
     assert(((pfn_ndrange)q->dispatch->clEnqueueNDRangeKernel)(q, k_add, 1, NULL, gws, lws, 0, NULL, &ev) == CL_SUCCESS);
     assert(ev != NULL);
 
@@ -452,11 +826,61 @@ int main(int argc, char **argv) {
     ((pfn_rel_smp)smp->dispatch->clReleaseSampler)(smp);
     printf("[PASS] 7. Native Adreno 740 PM4 compute + Image2D/Sampler/UAV dispatch validation\n");
 
+    /* Same group geometry as the fault report, using a bounded test kernel. */
+    cl_kernel hist = ((pfn_create_k)prog->dispatch->clCreateKernel)(prog, "atomic_hist", &err);
+    assert(err == CL_SUCCESS && hist);
+    size_t items = 33u * 512u, group = 512;
+    assert(bind_arg(hist, 0, sizeof(buf_a), &buf_a) == CL_SUCCESS);
+    assert(bind_arg(hist, 1, sizeof(buf_c), &buf_c) == CL_SUCCESS);
+    assert(bind_arg(hist, 2, SIZE_MAX, NULL) == CL_SUCCESS);
+    assert(bind_arg(hist, 3, sizeof(n_val), &n_val) == CL_SUCCESS);
+    assert(enqueue(q, hist, 1, NULL, &items, &group, 0, NULL, NULL) == CL_OUT_OF_RESOURCES);
+    assert(a740_mock_submit_count(dev->kmd) == 2u);
+    assert(bind_arg(hist, 2, 2048, NULL) == CL_SUCCESS);
+    typedef cl_int (CL_API_CALL *pfn_wg)(cl_kernel, cl_device_id, cl_kernel_work_group_info, size_t, void *, size_t *);
+    pfn_wg query_wg = (pfn_wg)hist->dispatch->clGetKernelWorkGroupInfo;
+    a740_cl_compiled_kernel_t *meta = &hist->program->compiled.kernels[hist->kernel_index];
+    a740_cl_compiled_kernel_t saved = *meta;
+    size_t max_group, max_device, dims[3], rejected = 1024u, total = 17u * 1024u;
+    pfn_get_dev_info get_info = (pfn_get_dev_info)dev->dispatch->clGetDeviceInfo;
+    assert(get_info(dev, CL_DEVICE_MAX_WORK_GROUP_SIZE, sizeof(max_device), &max_device, NULL) == CL_SUCCESS && max_device == 512u);
+    assert(get_info(dev, CL_DEVICE_MAX_WORK_ITEM_SIZES, sizeof(dims), dims, NULL) == CL_SUCCESS && dims[0] == 512u && dims[1] == 512u && dims[2] == 64u);
+    meta->uses_barrier = true;
+    meta->full_regs = 22u;
+    meta->branchstack = 2u;
+    assert(query_wg(hist, dev, CL_KERNEL_WORK_GROUP_SIZE, sizeof(max_group), &max_group, NULL) == CL_SUCCESS && max_group == 512u);
+    assert(enqueue(q, hist, 1, NULL, &total, &rejected, 0, NULL, NULL) == CL_INVALID_WORK_ITEM_SIZE);
+    size_t both[2] = {32, 32};
+    assert(enqueue(q, hist, 2, NULL, both, both, 0, NULL, NULL) == CL_INVALID_WORK_GROUP_SIZE);
+    meta->full_regs = 25u;
+    assert(query_wg(hist, dev, CL_KERNEL_WORK_GROUP_SIZE, sizeof(max_group), &max_group, NULL) == CL_SUCCESS && max_group == 256u);
+    assert(enqueue(q, hist, 1, NULL, &items, &group, 0, NULL, NULL) == CL_INVALID_WORK_GROUP_SIZE);
+    meta->full_regs = 22u;
+    meta->branchstack = 63u;
+    assert(query_wg(hist, dev, CL_KERNEL_WORK_GROUP_SIZE, sizeof(max_group), &max_group, NULL) == CL_SUCCESS && max_group == 256u);
+    assert(a740_mock_submit_count(dev->kmd) == 2u);
+    *meta = saved;
+    puts("[PASS] Barrier occupancy, 17 x 1024 and multidimensional oversize rejected before submit");
+    assert(enqueue(q, hist, 1, NULL, &items, &group, 0, NULL, NULL) == CL_SUCCESS);
+    const a740_mock_submit_record_t *record = a740_mock_last_submit(dev->kmd);
+    verify_pm4_compute_ib(record);
+    bool found_geometry = false;
+    for (uint32_t i = 2; i + 4 < record->ib_len; ++i) {
+        const uint32_t *dw = record->ib_dwords + i;
+        if (dw[0] == 0x70b30004u && dw[2] == 33u && dw[3] == 1u && dw[4] == 1u &&
+            dw[-2] == 0x40a9df01u && dw[-1] == 0x7fcu) found_geometry = true;
+    }
+    assert(found_geometry);
+    ((pfn_rel_k2)hist->dispatch->clReleaseKernel)(hist);
+    puts("[PASS] Mock PM4 33 groups x 512 items and local allocation bound");
+
     /* A failed wait must not return a completed event or allow stale readback. */
     typedef cl_int (CL_API_CALL *pfn_finish)(cl_command_queue);
     typedef void *(CL_API_CALL *pfn_map_buffer)(cl_command_queue, cl_mem, cl_bool, cl_map_flags,
                                                 size_t, size_t, cl_uint, const cl_event *, cl_event *, cl_int *);
     cl_event failed_event = NULL;
+    cl_command_queue peer = ((pfn_create_q)ctx->dispatch->clCreateCommandQueueWithProperties)(ctx, dev, qprops, &err);
+    assert(err == CL_SUCCESS && peer);
     a740_mock_fail_next_wait(dev->kmd, -110);
     assert(((pfn_finish)q->dispatch->clFinish)(q) == CL_SUCCESS); /* no second wait */
     assert(((pfn_ndrange)q->dispatch->clEnqueueNDRangeKernel)(q, k_add, 1, NULL, gws, lws, 0, NULL, &failed_event) == CL_OUT_OF_RESOURCES);
@@ -468,9 +892,15 @@ int main(int argc, char **argv) {
     assert(((pfn_map_buffer)q->dispatch->clEnqueueMapBuffer)(q, buf_c, CL_TRUE, CL_MAP_READ, 0, sizeof(host_out), 0, NULL, NULL, &err) == NULL);
     assert(err == CL_OUT_OF_RESOURCES);
     assert(((pfn_ndrange)q->dispatch->clEnqueueNDRangeKernel)(q, k_add, 1, NULL, gws, lws, 0, NULL, NULL) == CL_OUT_OF_RESOURCES);
-    assert(a740_mock_submit_count(dev->kmd) == 3u);
+    assert(a740_mock_submit_count(dev->kmd) == 4u);
     printf("[PASS] 7c. Fence timeout propagates through enqueue, finish, read and map\n");
 
+    assert(((pfn_finish)peer->dispatch->clFinish)(peer) == CL_OUT_OF_RESOURCES);
+    assert(((pfn_read)peer->dispatch->clEnqueueReadBuffer)(peer, buf_c, CL_TRUE, 0, sizeof(host_out), host_out, 0, NULL, NULL) == CL_OUT_OF_RESOURCES);
+    assert(!((pfn_create_buf)ctx->dispatch->clCreateBuffer)(ctx, CL_MEM_READ_WRITE, 120u, NULL, &err) && err == CL_OUT_OF_RESOURCES);
+    assert(!((pfn_prog_bin)ctx->dispatch->clCreateProgramWithBinary)(ctx, 1, &dev, &bin_sz, (const unsigned char **)bins_arr, &bin_status, &err) && err == CL_OUT_OF_RESOURCES);
+    assert(!((pfn_create_ctx)plat->dispatch->clCreateContext)(cprops, 1, &dev, NULL, NULL, &err) && err == CL_DEVICE_NOT_AVAILABLE);
+    free(bin_buf);
     /* Cleanup */
     typedef cl_int (CL_API_CALL *pfn_rel_ev)(cl_event);
     typedef cl_int (CL_API_CALL *pfn_rel_k)(cl_kernel);
@@ -488,8 +918,17 @@ int main(int argc, char **argv) {
     ((pfn_rel_m)buf_c->dispatch->clReleaseMemObject)(buf_c);
     ((pfn_rel_m)buf_b->dispatch->clReleaseMemObject)(buf_b);
     ((pfn_rel_m)buf_a->dispatch->clReleaseMemObject)(buf_a);
+    ((pfn_rel_q)peer->dispatch->clReleaseCommandQueue)(peer);
     ((pfn_rel_q)q->dispatch->clReleaseCommandQueue)(q);
     ((pfn_rel_c)ctx->dispatch->clReleaseContext)(ctx);
+    assert(!dev->active_contexts && atomic_load(&dev->lost));
+    ctx = ((pfn_create_ctx)plat->dispatch->clCreateContext)(cprops, 1, &dev, NULL, NULL, &err);
+    assert(ctx && err == CL_SUCCESS && !atomic_load(&dev->lost) && !a740_mock_submit_count(dev->kmd));
+    cl_mem fresh = ((pfn_create_buf)ctx->dispatch->clCreateBuffer)(ctx, CL_MEM_READ_WRITE, 120u, NULL, &err);
+    assert(fresh && err == CL_SUCCESS);
+    ((pfn_rel_m)fresh->dispatch->clReleaseMemObject)(fresh);
+    ((pfn_rel_c)ctx->dispatch->clReleaseContext)(ctx);
+    puts("[PASS] Device loss rejects peer queue, new BO and binary upload until all old contexts drain");
 
     /* 8. Deterministic Linux mainline Mesa Freedreno A740 register & descriptor conformance */
     {

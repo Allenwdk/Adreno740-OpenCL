@@ -20,6 +20,55 @@
 #include <time.h>
 #endif
 
+/* Opt-in local diagnostics for GUI applications that discard stderr. Only
+ * record build diagnostics and event metadata, never source or buffer data. */
+static void trace_cl_event(const char *stage, cl_int status, size_t bytes, const char *detail) {
+#ifdef _WIN32
+    if (GetEnvironmentVariableW(L"A740_CL_DIAGNOSTICS", NULL, 0) != 2) return;
+    wchar_t enabled[2], path[MAX_PATH];
+    if (GetEnvironmentVariableW(L"A740_CL_DIAGNOSTICS", enabled, 2) != 1 || enabled[0] != L'1') return;
+    DWORD n = GetTempPathW(MAX_PATH, path);
+    if (!n || n > MAX_PATH - 48) return;
+    if (swprintf(path+n, MAX_PATH-n, L"Sheng-OpenCL-%lu.log", GetCurrentProcessId()) < 0) return;
+    FILE *f = _wfopen(path, L"ab");
+    if (!f) return;
+    if (fseek(f, 0, SEEK_END) == 0 && (unsigned long)ftell(f) < 262144UL)
+        fprintf(f, "%llu %s status=%d bytes=%zu %.512s\n", (unsigned long long)GetTickCount64(),
+                stage, (int)status, bytes, detail ? detail : "");
+    fclose(f);
+#else
+    (void)stage; (void)status; (void)bytes; (void)detail;
+#endif
+}
+
+/* Use a conservative device cap for clients that size their reductions
+ * from the device limit alone. Never resize an explicit NDRange. */
+#define A740_DEVICE_WG_MAX 512u
+
+static bool prefer_wave128(const a740_cl_compiled_kernel_t *ck) {
+    return ck->full_regs <= 12u;
+}
+
+/* Workgroup barriers require the whole group to be resident. A740 has
+ * 96 vec4 units per pair of 64-lane waves, and a 256-entry branch stack.
+ * Double-width waves consume twice the register budget. See Freedreno
+ * ir3_get_reg_dependent_max_waves and ir3_get_waves_per_wg. */
+static uint32_t kernel_wg_limit(const a740_cl_compiled_kernel_t *ck) {
+    if (!ck->uses_barrier) return A740_DEVICE_WG_MAX;
+    if (!ck->full_regs || ck->full_regs > 48u || ck->half_regs > 48u || ck->branchstack > 64u)
+        return 0;
+    uint32_t width = prefer_wave128(ck) ? 2u : 1u;
+    uint32_t regs = ck->full_regs + (ck->half_regs + 1u) / 2u;
+    uint32_t pairs = 96u / (regs * width);
+    uint32_t stack = (ck->branchstack + 1u) & ~1u;
+    if (stack && pairs > 256u / (2u * stack)) pairs = 256u / (2u * stack);
+    uint32_t capacity = pairs * 128u * width;
+    /* A power of two also works for pairwise reductions. */
+    uint32_t limit = A740_DEVICE_WG_MAX;
+    while (limit > capacity) limit >>= 1;
+    return limit;
+}
+
 /* ---- Global Platform & Device Singleton ---- */
 static struct _cl_platform_id g_platform;
 static struct _cl_device_id   g_device;
@@ -66,6 +115,7 @@ cl_platform_id a740_cl_get_platform(void) {
             g_device.kmd = kmd;
             a740_kmd_get_info(kmd, &g_device.kmd_info);
             a740_mutex_init(&g_device.lock);
+            atomic_init(&g_device.lost, false);
 
             /* Query system memory to report realistic global_mem_size (half of RAM, min 2 GiB) */
             uint64_t total_ram = 8ULL * 1024ULL * 1024ULL * 1024ULL;
@@ -79,7 +129,7 @@ cl_platform_id a740_cl_get_platform(void) {
             g_device.global_mem_size = total_ram / 2ULL;
             if (g_device.global_mem_size < 2ULL * 1024ULL * 1024ULL * 1024ULL)
                 g_device.global_mem_size = 2ULL * 1024ULL * 1024ULL * 1024ULL;
-            g_device.max_alloc_size = g_device.global_mem_size / 2ULL;
+            g_device.max_alloc_size = A740_CL_MAX_BUFFER_BYTES;
             g_initialized = true;
         }
     }
@@ -187,14 +237,70 @@ static size_t image_element_size(const cl_image_format *fmt) {
     return ch * comp;
 }
 
-static a740_kmd_bo_t *mem_root_bo(cl_mem m, size_t *out_off) {
-    size_t off = 0;
-    while (m->parent) {
-        off += m->offset;
-        m = m->parent;
+static cl_mem mem_root(cl_mem m) {
+    return m->parent ? m->parent : m; /* nested sub-buffers are rejected */
+}
+
+struct a740_map {
+    struct a740_map *next;
+    void *ptr;
+    size_t offset, size;
+    bool staged, owns_ptr, write;
+};
+
+static bool mem_range(cl_mem m, size_t off, size_t size) {
+    return size && off <= m->size && size <= m->size - off;
+}
+
+/* A single GPU range may have two unrelated CPU mappings. The root owns
+ * both handles and each submission must reference both for its lifetime. */
+static bool mem_valid(cl_mem m) {
+    cl_mem r = mem_root(m);
+    if (!r->bo.gpu_va || !r->bo.handle || !r->bo.cpu_ptr || !mem_range(r, m->offset, m->size) ||
+        r->bo.gpu_va > UINT64_MAX - r->size) return false;
+    if (!r->tail.handle) return r->size <= r->bo.size;
+    return r->bo.size == A740_GEM_MAX_BYTES && r->size > r->bo.size && r->tail.cpu_ptr &&
+           r->tail.gpu_va == r->bo.gpu_va + r->bo.size && r->size - r->bo.size <= r->tail.size;
+}
+
+static bool mem_begin(cl_mem root, uint32_t op) {
+    a740_kmd_dev_t *dev = root->context->device->kmd;
+    if (a740_kmd_bo_cpu_prep(dev, &root->bo, op, 30000)) return false;
+    if (root->tail.handle && a740_kmd_bo_cpu_prep(dev, &root->tail, op, 30000)) {
+        a740_kmd_bo_cpu_fini(dev, &root->bo);
+        return false;
     }
-    if (out_off) *out_off = off;
-    return &m->bo;
+    return true;
+}
+
+static bool mem_end(cl_mem root) {
+    a740_kmd_dev_t *dev = root->context->device->kmd;
+    int err = root->tail.handle ? a740_kmd_bo_cpu_fini(dev, &root->tail) : 0;
+    return !a740_kmd_bo_cpu_fini(dev, &root->bo) && !err;
+}
+
+/* Callers validate the complete range before walking individual spans. */
+static uint8_t *mem_span(cl_mem root, size_t off, size_t *chunk) {
+    if (off >= root->bo.size) return (uint8_t *)root->tail.cpu_ptr + (off - root->bo.size);
+    size_t avail = (size_t)root->bo.size - off;
+    if (*chunk > avail) *chunk = avail;
+    return (uint8_t *)root->bo.cpu_ptr + off;
+}
+
+static void mem_transfer(cl_mem root, size_t off, void *host, size_t size, bool write) {
+    uint8_t *p = host;
+    while (size) {
+        size_t n = size;
+        uint8_t *data = mem_span(root, off, &n);
+        if (write) memmove(data, p, n);
+        else memmove(p, data, n);
+        size -= n; off += n; p += n;
+    }
+}
+
+static void mem_free_bos(cl_mem r) {
+    if (r->tail.handle) a740_kmd_bo_free(r->context->device->kmd, &r->tail);
+    if (r->bo.handle) a740_kmd_bo_free(r->context->device->kmd, &r->bo);
 }
 
 /* =========================================================================
@@ -223,7 +329,7 @@ cl_int CL_API_CALL a740_clIcdGetPlatformIDsKHR(cl_uint num_entries, cl_platform_
 static const char *kPlatformExtensions =
     "cl_khr_icd cl_khr_il_program cl_khr_global_int32_base_atomics cl_khr_global_int32_extended_atomics "
     "cl_khr_local_int32_base_atomics cl_khr_local_int32_extended_atomics cl_khr_byte_addressable_store "
-    "cl_khr_fp16 cl_khr_3d_image_writes";
+    "cl_khr_3d_image_writes";
 
 cl_int CL_API_CALL a740_clGetPlatformInfo(cl_platform_id platform, cl_platform_info param_name,
                                           size_t param_value_size, void *param_value, size_t *param_value_size_ret) {
@@ -245,7 +351,6 @@ cl_int CL_API_CALL a740_clGetPlatformInfo(cl_platform_id platform, cl_platform_i
                 { CL_MAKE_VERSION(1, 0, 0), "cl_khr_global_int32_base_atomics" },
                 { CL_MAKE_VERSION(1, 0, 0), "cl_khr_local_int32_base_atomics" },
                 { CL_MAKE_VERSION(1, 0, 0), "cl_khr_byte_addressable_store" },
-                { CL_MAKE_VERSION(1, 0, 0), "cl_khr_fp16" },
             };
             return ret_info(exts, sizeof(exts), param_value_size, param_value, param_value_size_ret);
         }
@@ -278,9 +383,9 @@ cl_int CL_API_CALL a740_clGetDeviceInfo(cl_device_id device, cl_device_info para
         case CL_DEVICE_VENDOR_ID: return ret_u32(0x5143u, param_value_size, param_value, param_value_size_ret); /* Qualcomm */
         case CL_DEVICE_MAX_COMPUTE_UNITS: return ret_u32(device->kmd_info.num_compute_units ? device->kmd_info.num_compute_units : 6u, param_value_size, param_value, param_value_size_ret);
         case CL_DEVICE_MAX_WORK_ITEM_DIMENSIONS: return ret_u32(3u, param_value_size, param_value, param_value_size_ret);
-        case CL_DEVICE_MAX_WORK_GROUP_SIZE: return ret_sz(1024u, param_value_size, param_value, param_value_size_ret);
+        case CL_DEVICE_MAX_WORK_GROUP_SIZE: return ret_sz(A740_DEVICE_WG_MAX, param_value_size, param_value, param_value_size_ret);
         case CL_DEVICE_MAX_WORK_ITEM_SIZES: {
-            size_t sizes[3] = { 1024u, 1024u, 64u };
+            size_t sizes[3] = { A740_DEVICE_WG_MAX, A740_DEVICE_WG_MAX, 64u };
             return ret_info(sizes, sizeof(sizes), param_value_size, param_value, param_value_size_ret);
         }
         case CL_DEVICE_PREFERRED_VECTOR_WIDTH_CHAR:
@@ -292,9 +397,10 @@ cl_int CL_API_CALL a740_clGetDeviceInfo(cl_device_id device, cl_device_info para
         case CL_DEVICE_PREFERRED_VECTOR_WIDTH_LONG:
         case CL_DEVICE_NATIVE_VECTOR_WIDTH_LONG:
         case CL_DEVICE_PREFERRED_VECTOR_WIDTH_FLOAT:
-        case CL_DEVICE_NATIVE_VECTOR_WIDTH_FLOAT:
+        case CL_DEVICE_NATIVE_VECTOR_WIDTH_FLOAT:  return ret_u32(1u, param_value_size, param_value, param_value_size_ret);
+        /* The source compiler cannot yet lower half2 arithmetic. */
         case CL_DEVICE_PREFERRED_VECTOR_WIDTH_HALF:
-        case CL_DEVICE_NATIVE_VECTOR_WIDTH_HALF:   return ret_u32(1u, param_value_size, param_value, param_value_size_ret);
+        case CL_DEVICE_NATIVE_VECTOR_WIDTH_HALF:   return ret_u32(0u, param_value_size, param_value, param_value_size_ret);
         case CL_DEVICE_PREFERRED_VECTOR_WIDTH_DOUBLE:
         case CL_DEVICE_NATIVE_VECTOR_WIDTH_DOUBLE: return ret_u32(0u, param_value_size, param_value, param_value_size_ret);
         case CL_DEVICE_MAX_CLOCK_FREQUENCY: return ret_u32((cl_uint)(device->kmd_info.max_freq_hz / 1000000ULL), param_value_size, param_value, param_value_size_ret);
@@ -317,8 +423,8 @@ cl_int CL_API_CALL a740_clGetDeviceInfo(cl_device_id device, cl_device_info para
         case CL_DEVICE_MAX_PARAMETER_SIZE: return ret_sz(1024u, param_value_size, param_value, param_value_size_ret);
         case CL_DEVICE_MEM_BASE_ADDR_ALIGN: return ret_u32(4096u * 8u, param_value_size, param_value, param_value_size_ret);
         case CL_DEVICE_MIN_DATA_TYPE_ALIGN_SIZE: return ret_u32(128u, param_value_size, param_value, param_value_size_ret);
+        case CL_DEVICE_HALF_FP_CONFIG: return ret_u64(0, param_value_size, param_value, param_value_size_ret);
         case CL_DEVICE_SINGLE_FP_CONFIG:
-        case CL_DEVICE_HALF_FP_CONFIG:
         case CL_DEVICE_DOUBLE_FP_CONFIG:
             return ret_u64(CL_FP_INF_NAN | CL_FP_ROUND_TO_NEAREST | CL_FP_FMA, param_value_size, param_value, param_value_size_ret);
         case CL_DEVICE_GLOBAL_MEM_CACHE_TYPE: return ret_u32(CL_READ_WRITE_CACHE, param_value_size, param_value, param_value_size_ret);
@@ -332,15 +438,20 @@ cl_int CL_API_CALL a740_clGetDeviceInfo(cl_device_id device, cl_device_info para
         case CL_DEVICE_ERROR_CORRECTION_SUPPORT: return ret_u32(CL_FALSE, param_value_size, param_value, param_value_size_ret);
         case CL_DEVICE_HOST_UNIFIED_MEMORY: return ret_u32(CL_TRUE, param_value_size, param_value, param_value_size_ret);
         case CL_DEVICE_PROFILING_TIMER_RESOLUTION: return ret_sz(52u, param_value_size, param_value, param_value_size_ret);
+        case CL_DEVICE_AVAILABLE: {
+            a740_mutex_lock(&device->lock);
+            cl_bool available = !atomic_load(&device->lost) || !device->active_contexts;
+            a740_mutex_unlock(&device->lock);
+            return ret_u32(available, param_value_size, param_value, param_value_size_ret);
+        }
         case CL_DEVICE_ENDIAN_LITTLE:
-        case CL_DEVICE_AVAILABLE:
         case CL_DEVICE_COMPILER_AVAILABLE:
         case CL_DEVICE_LINKER_AVAILABLE: return ret_u32(CL_TRUE, param_value_size, param_value, param_value_size_ret);
         case CL_DEVICE_EXECUTION_CAPABILITIES: return ret_u64(CL_EXEC_KERNEL | CL_EXEC_NATIVE_KERNEL, param_value_size, param_value, param_value_size_ret);
         case CL_DEVICE_QUEUE_ON_HOST_PROPERTIES: return ret_u64(CL_QUEUE_PROFILING_ENABLE | CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE, param_value_size, param_value, param_value_size_ret);
         case CL_DEVICE_NAME: return ret_str("Qualcomm Adreno 740 (SM8550 Native OpenCL)", param_value_size, param_value, param_value_size_ret);
         case CL_DEVICE_VENDOR: return ret_str("Qualcomm / SharkyWoA", param_value_size, param_value, param_value_size_ret);
-        case CL_DRIVER_VERSION: return ret_str("1.0.0-a740-native", param_value_size, param_value, param_value_size_ret);
+        case CL_DRIVER_VERSION: return ret_str("1.0.7-a740-native", param_value_size, param_value, param_value_size_ret);
         case CL_DEVICE_PROFILE: return ret_str("FULL_PROFILE", param_value_size, param_value, param_value_size_ret);
         case CL_DEVICE_VERSION: return ret_str("OpenCL 3.0 Adreno740 Native", param_value_size, param_value, param_value_size_ret);
         case CL_DEVICE_OPENCL_C_VERSION: return ret_str("OpenCL C 1.2 ", param_value_size, param_value, param_value_size_ret);
@@ -358,7 +469,7 @@ cl_int CL_API_CALL a740_clGetDeviceInfo(cl_device_id device, cl_device_info para
         case CL_DEVICE_REFERENCE_COUNT: return ret_u32(1u, param_value_size, param_value, param_value_size_ret);
         case CL_DEVICE_PREFERRED_INTEROP_USER_SYNC: return ret_u32(CL_TRUE, param_value_size, param_value, param_value_size_ret);
         case CL_DEVICE_PRINTF_BUFFER_SIZE: return ret_sz(1048576u, param_value_size, param_value, param_value_size_ret);
-        case CL_DEVICE_SVM_CAPABILITIES: return ret_u64(CL_DEVICE_SVM_COARSE_GRAIN_BUFFER, param_value_size, param_value, param_value_size_ret);
+        case CL_DEVICE_SVM_CAPABILITIES: return ret_u64(0, param_value_size, param_value, param_value_size_ret);
         case CL_DEVICE_IL_VERSION: return ret_str("SPIR-V_1.2", param_value_size, param_value, param_value_size_ret);
         case CL_DEVICE_NUMERIC_VERSION: return ret_u32(CL_MAKE_VERSION(3, 0, 0), param_value_size, param_value, param_value_size_ret);
         case CL_DEVICE_ATOMIC_MEMORY_CAPABILITIES:
@@ -399,7 +510,6 @@ cl_int CL_API_CALL a740_clGetDeviceInfo(cl_device_id device, cl_device_info para
                 { CL_MAKE_VERSION(1, 0, 0), "cl_khr_global_int32_base_atomics" },
                 { CL_MAKE_VERSION(1, 0, 0), "cl_khr_local_int32_base_atomics" },
                 { CL_MAKE_VERSION(1, 0, 0), "cl_khr_byte_addressable_store" },
-                { CL_MAKE_VERSION(1, 0, 0), "cl_khr_fp16" },
             };
             return ret_info(exts, sizeof(exts), param_value_size, param_value, param_value_size_ret);
         }
@@ -437,6 +547,31 @@ cl_int CL_API_CALL a740_clCreateSubDevices(cl_device_id in_device, const cl_devi
  * Context API
  * ========================================================================= */
 
+/* All queues use a single WDDM device. An uncertain fence invalidates every
+ * context sharing that device. Keep the old handle until all dependent BOs,
+ * programs and queues have been released. Never replay a failed submission. */
+static bool acquire_context_device(cl_device_id dev) {
+    bool ok = true;
+    a740_mutex_lock(&dev->lock);
+    if (atomic_load(&dev->lost)) {
+        a740_kmd_dev_t *fresh = dev->active_contexts ? NULL : a740_kmd_open();
+        a740_kmd_info_t info;
+        if (fresh && !a740_kmd_get_info(fresh, &info) && info.chip_id == dev->kmd_info.chip_id &&
+            info.gpu_id == dev->kmd_info.gpu_id) {
+            a740_kmd_close(dev->kmd);
+            dev->kmd = fresh;
+            atomic_store(&dev->lost, false);
+            trace_cl_event("device-reopened", CL_SUCCESS, 0, NULL);
+        } else {
+            if (fresh) a740_kmd_close(fresh);
+            ok = false;
+        }
+    }
+    if (ok) ++dev->active_contexts;
+    a740_mutex_unlock(&dev->lock);
+    return ok;
+}
+
 cl_context CL_API_CALL a740_clCreateContext(const cl_context_properties *properties, cl_uint num_devices,
                                             const cl_device_id *devices,
                                             void (CL_API_CALL *pfn_notify)(const char *, const void *, size_t, void *),
@@ -452,6 +587,11 @@ cl_context CL_API_CALL a740_clCreateContext(const cl_context_properties *propert
     cl_context ctx = (cl_context)calloc(1, sizeof(*ctx));
     if (!ctx) {
         if (errcode_ret) *errcode_ret = CL_OUT_OF_HOST_MEMORY;
+        return NULL;
+    }
+    if (!acquire_context_device(devices[0])) {
+        free(ctx);
+        if (errcode_ret) *errcode_ret = CL_DEVICE_NOT_AVAILABLE;
         return NULL;
     }
     ctx->dispatch = &g_a740_icd_dispatch;
@@ -504,6 +644,9 @@ cl_int CL_API_CALL a740_clReleaseContext(cl_context context) {
             free(cb);
             cb = next;
         }
+        a740_mutex_lock(&context->device->lock);
+        --context->device->active_contexts;
+        a740_mutex_unlock(&context->device->lock);
         a740_mutex_destroy(&context->lock);
         free(context->properties);
         context->magic = 0;
@@ -554,6 +697,10 @@ cl_command_queue CL_API_CALL a740_clCreateCommandQueue(cl_context context, cl_de
     }
     if (!device || device != context->device) {
         if (errcode_ret) *errcode_ret = CL_INVALID_DEVICE;
+        return NULL;
+    }
+    if (atomic_load(&device->lost)) {
+        if (errcode_ret) *errcode_ret = CL_OUT_OF_RESOURCES;
         return NULL;
     }
     cl_command_queue q = (cl_command_queue)calloc(1, sizeof(*q));
@@ -617,7 +764,7 @@ cl_int CL_API_CALL a740_clFinish(cl_command_queue q) {
     if (!q || q->magic != A740_CL_MAGIC_QUEUE) return CL_INVALID_COMMAND_QUEUE;
     /* Synchronous dispatch holds this lock through the only fence wait. */
     a740_mutex_lock(&q->lock);
-    cl_int rc = q->dispatch_error;
+    cl_int rc = atomic_load(&q->device->lost) ? CL_OUT_OF_RESOURCES : q->dispatch_error;
     a740_mutex_unlock(&q->lock);
     return rc;
 }
@@ -642,7 +789,13 @@ cl_mem CL_API_CALL a740_clCreateBuffer(cl_context context, cl_mem_flags flags, s
         return NULL;
     }
     if (size == 0 || size > context->device->max_alloc_size) {
+        trace_cl_event("buffer", CL_INVALID_BUFFER_SIZE, size, NULL);
         if (errcode_ret) *errcode_ret = CL_INVALID_BUFFER_SIZE;
+        return NULL;
+    }
+    if (atomic_load(&context->device->lost)) {
+        trace_cl_event("buffer", CL_OUT_OF_RESOURCES, size, "lost device, release stale contexts");
+        if (errcode_ret) *errcode_ret = CL_OUT_OF_RESOURCES;
         return NULL;
     }
     bool use_hp = (flags & CL_MEM_USE_HOST_PTR) != 0;
@@ -661,28 +814,41 @@ cl_mem CL_API_CALL a740_clCreateBuffer(cl_context context, cl_mem_flags flags, s
         if (errcode_ret) *errcode_ret = CL_OUT_OF_HOST_MEMORY;
         return NULL;
     }
-    if (a740_kmd_bo_alloc(context->device->kmd, size, A740_MSM_BO_CACHED_COHERENT, &m->bo) != 0) {
+    m->context = context;
+    m->size = size;
+    size_t head = size > A740_GEM_MAX_BYTES ? (size_t)A740_GEM_MAX_BYTES : size;
+    if (a740_kmd_bo_alloc(context->device->kmd, head, A740_MSM_BO_CACHED_COHERENT, &m->bo) != 0 ||
+        (size > head && (m->bo.gpu_va > UINT64_MAX - size ||
+         a740_kmd_bo_alloc_at(context->device->kmd, size-head, m->bo.flags, m->bo.gpu_va+head, &m->tail))) ||
+        !mem_valid(m)) {
+        trace_cl_event("buffer", CL_MEM_OBJECT_ALLOCATION_FAILURE, size, "GPU mapping unavailable");
+        mem_free_bos(m);
         free(m);
         if (errcode_ret) *errcode_ret = CL_MEM_OBJECT_ALLOCATION_FAILURE;
         return NULL;
     }
+    if (use_hp || copy_hp) {
+        bool ok = mem_begin(m, A740_MSM_PREP_WRITE);
+        if (ok) {
+            mem_transfer(m, 0, host_ptr, size, true);
+            ok = mem_end(m);
+        }
+        if (!ok) {
+            mem_free_bos(m);
+            free(m);
+            if (errcode_ret) *errcode_ret = CL_OUT_OF_RESOURCES;
+            return NULL;
+        }
+    }
     m->dispatch = &g_a740_icd_dispatch;
     m->magic = A740_CL_MAGIC_MEM;
     atomic_init(&m->refcnt, 1);
-    m->context = context;
     atomic_fetch_add(&context->refcnt, 1);
     m->type = CL_MEM_OBJECT_BUFFER;
     m->flags = flags;
-    m->size = size;
     m->host_ptr = use_hp ? host_ptr : NULL;
     m->owns_bo = true;
     a740_mutex_init(&m->lock);
-
-    if ((use_hp || copy_hp) && host_ptr && m->bo.cpu_ptr) {
-        a740_kmd_bo_cpu_prep(context->device->kmd, &m->bo, A740_MSM_PREP_WRITE, 5000ULL);
-        memcpy(m->bo.cpu_ptr, host_ptr, size);
-        a740_kmd_bo_cpu_fini(context->device->kmd, &m->bo);
-    }
 
     if (errcode_ret) *errcode_ret = CL_SUCCESS;
     return m;
@@ -705,7 +871,7 @@ cl_mem CL_API_CALL a740_clCreateSubBuffer(cl_mem buffer, cl_mem_flags flags, cl_
         return NULL;
     }
     const cl_buffer_region *reg = (const cl_buffer_region *)create_info;
-    if (reg->size == 0 || reg->origin + reg->size > buffer->size) {
+    if (reg->size == 0 || reg->origin > buffer->size || reg->size > buffer->size - reg->origin) {
         if (errcode_ret) *errcode_ret = CL_INVALID_VALUE;
         return NULL;
     }
@@ -731,6 +897,8 @@ cl_mem CL_API_CALL a740_clCreateSubBuffer(cl_mem buffer, cl_mem_flags flags, cl_
     return sub;
 }
 
+cl_int CL_API_CALL a740_clReleaseMemObject(cl_mem memobj);
+
 cl_mem CL_API_CALL a740_clCreateImage(cl_context context, cl_mem_flags flags, const cl_image_format *image_format,
                                       const cl_image_desc *image_desc, void *host_ptr, cl_int *errcode_ret) {
     if (!context || context->magic != A740_CL_MAGIC_CONTEXT) {
@@ -745,8 +913,20 @@ cl_mem CL_API_CALL a740_clCreateImage(cl_context context, cl_mem_flags flags, co
     size_t w = image_desc->image_width;
     size_t h = image_desc->image_height ? image_desc->image_height : 1u;
     size_t d = image_desc->image_depth ? image_desc->image_depth : 1u;
-    size_t row_pitch = image_desc->image_row_pitch ? image_desc->image_row_pitch : ((w * esz + 63u) & ~63u);
+    if (!esz || w > (SIZE_MAX - 63u) / esz) {
+        if (errcode_ret) *errcode_ret = CL_INVALID_IMAGE_SIZE;
+        return NULL;
+    }
+    size_t row_pitch = image_desc->image_row_pitch ? image_desc->image_row_pitch : ((w * esz + 63u) & ~(size_t)63);
+    if (row_pitch < w * esz || h > SIZE_MAX / row_pitch) {
+        if (errcode_ret) *errcode_ret = CL_INVALID_IMAGE_SIZE;
+        return NULL;
+    }
     size_t slice_pitch = image_desc->image_slice_pitch ? image_desc->image_slice_pitch : (row_pitch * h);
+    if (slice_pitch < row_pitch * h || d > context->device->max_alloc_size / slice_pitch) {
+        if (errcode_ret) *errcode_ret = CL_INVALID_IMAGE_SIZE;
+        return NULL;
+    }
     size_t total = slice_pitch * d;
 
     cl_mem m = a740_clCreateBuffer(context, flags & ~(CL_MEM_COPY_HOST_PTR | CL_MEM_USE_HOST_PTR), total, NULL, errcode_ret);
@@ -761,13 +941,23 @@ cl_mem CL_API_CALL a740_clCreateImage(cl_context context, cl_mem_flags flags, co
     m->img_desc.image_slice_pitch = slice_pitch;
     m->element_size = esz;
     if ((flags & (CL_MEM_COPY_HOST_PTR | CL_MEM_USE_HOST_PTR)) && host_ptr && m->bo.cpu_ptr) {
+        if (!mem_begin(m, A740_MSM_PREP_WRITE)) {
+            a740_clReleaseMemObject(m);
+            if (errcode_ret) *errcode_ret = CL_OUT_OF_RESOURCES;
+            return NULL;
+        }
         size_t src_rp = image_desc->image_row_pitch ? image_desc->image_row_pitch : (w * esz);
         for (size_t z = 0; z < d; z++) {
             for (size_t y = 0; y < h; y++) {
-                memcpy((uint8_t *)m->bo.cpu_ptr + z * slice_pitch + y * row_pitch,
-                       (const uint8_t *)host_ptr + (z * h + y) * src_rp,
-                       w * esz);
+                size_t src_sp = image_desc->image_slice_pitch ? image_desc->image_slice_pitch : h * src_rp;
+                mem_transfer(m, z * slice_pitch + y * row_pitch,
+                             (uint8_t *)host_ptr + z * src_sp + y * src_rp, w * esz, true);
             }
+        }
+        if (!mem_end(m)) {
+            a740_clReleaseMemObject(m);
+            if (errcode_ret) *errcode_ret = CL_OUT_OF_RESOURCES;
+            return NULL;
         }
     }
     return m;
@@ -816,7 +1006,14 @@ cl_int CL_API_CALL a740_clReleaseMemObject(cl_mem memobj) {
             free(cb);
             cb = next;
         }
-        if (memobj->owns_bo) a740_kmd_bo_free(memobj->context->device->kmd, &memobj->bo);
+        while (memobj->maps) {
+            struct a740_map *map = memobj->maps;
+            memobj->maps = map->next;
+            if (map->owns_ptr) free(map->ptr);
+            mem_end(mem_root(memobj));
+            free(map);
+        }
+        if (memobj->owns_bo) mem_free_bos(memobj);
         if (memobj->parent) a740_clReleaseMemObject(memobj->parent);
         a740_mutex_destroy(&memobj->lock);
         a740_clReleaseContext(memobj->context);
@@ -894,14 +1091,13 @@ cl_int CL_API_CALL a740_clSetMemObjectDestructorCallback(cl_mem m, void (CL_API_
 }
 
 void *CL_API_CALL a740_clSVMAlloc(cl_context context, cl_svm_mem_flags flags, size_t size, cl_uint alignment) {
-    (void)flags; (void)alignment;
-    if (!context || context->magic != A740_CL_MAGIC_CONTEXT || size == 0) return NULL;
-    return calloc(1, size);
+    /* CPU allocations have no SMMU mapping in this backend. */
+    (void)context; (void)flags; (void)size; (void)alignment;
+    return NULL;
 }
 
 void CL_API_CALL a740_clSVMFree(cl_context context, void *svm_pointer) {
-    (void)context;
-    free(svm_pointer);
+    (void)context; (void)svm_pointer;
 }
 
 /* =========================================================================
@@ -990,6 +1186,7 @@ static void program_free_kernel_bos(cl_program p) {
 
 static int program_upload_kernels(cl_program p) {
     program_free_kernel_bos(p);
+    if (atomic_load(&p->device->lost)) return -1;
     if (p->compiled.num_kernels == 0) return 0;
     p->kernel_bos = (a740_kmd_bo_t *)calloc(p->compiled.num_kernels, sizeof(a740_kmd_bo_t));
     if (!p->kernel_bos) return -1;
@@ -1001,10 +1198,17 @@ static int program_upload_kernels(cl_program p) {
             program_free_kernel_bos(p);
             return -1;
         }
-        a740_kmd_bo_cpu_prep(p->device->kmd, &p->kernel_bos[i], A740_MSM_PREP_WRITE, 5000ULL);
+        if (!p->kernel_bos[i].cpu_ptr || !p->kernel_bos[i].gpu_va ||
+            a740_kmd_bo_cpu_prep(p->device->kmd, &p->kernel_bos[i], A740_MSM_PREP_WRITE, 5000ULL)) {
+            program_free_kernel_bos(p);
+            return -1;
+        }
         memcpy(p->kernel_bos[i].cpu_ptr, p->compiled.kernels[i].isa_words,
                (size_t)p->compiled.kernels[i].isa_word_count * sizeof(uint64_t));
-        a740_kmd_bo_cpu_fini(p->device->kmd, &p->kernel_bos[i]);
+        if (a740_kmd_bo_cpu_fini(p->device->kmd, &p->kernel_bos[i])) {
+            program_free_kernel_bos(p);
+            return -1;
+        }
     }
     return 0;
 }
@@ -1096,6 +1300,8 @@ cl_program CL_API_CALL a740_clCreateProgramWithIL(cl_context context, const void
     return p;
 }
 
+cl_int CL_API_CALL a740_clReleaseProgram(cl_program p);
+
 cl_program CL_API_CALL a740_clCreateProgramWithBinary(cl_context context, cl_uint num_devices, const cl_device_id *device_list,
                                                       const size_t *lengths, const unsigned char **binaries,
                                                       cl_int *binary_status, cl_int *errcode_ret) {
@@ -1127,8 +1333,12 @@ cl_program CL_API_CALL a740_clCreateProgramWithBinary(cl_context context, cl_uin
     p->build_status = CL_BUILD_SUCCESS;
     p->binary_type = CL_PROGRAM_BINARY_TYPE_EXECUTABLE;
     a740_mutex_init(&p->lock);
-    program_upload_kernels(p);
     if (binary_status) binary_status[0] = CL_SUCCESS;
+    if (program_upload_kernels(p)) {
+        a740_clReleaseProgram(p);
+        if (errcode_ret) *errcode_ret = CL_OUT_OF_RESOURCES;
+        return NULL;
+    }
     if (errcode_ret) *errcode_ret = CL_SUCCESS;
     return p;
 }
@@ -1166,7 +1376,10 @@ cl_int CL_API_CALL a740_clBuildProgram(cl_program p, cl_uint num_devices, const 
     p->build_options = options ? strdup(options) : strdup("");
 
     cl_int rc = CL_SUCCESS;
-    if (p->source) {
+    if (atomic_load(&p->device->lost)) {
+        p->build_status = CL_BUILD_ERROR;
+        rc = CL_OUT_OF_RESOURCES;
+    } else if (p->source) {
         a740_cl_compiled_program_free(&p->compiled);
         if (a740_cl_compile_source(p->source, options, &p->compiled) != 0) {
             p->build_status = CL_BUILD_ERROR;
@@ -1196,6 +1409,9 @@ cl_int CL_API_CALL a740_clBuildProgram(cl_program p, cl_uint num_devices, const 
         p->build_status = CL_BUILD_ERROR;
         rc = CL_INVALID_PROGRAM;
     }
+    if (rc != CL_SUCCESS) trace_cl_event("build", rc, 0, atomic_load(&p->device->lost)
+                                        ? "lost device, release stale contexts" : p->compiled.build_log);
+    else if (p->compiled.num_kernels) trace_cl_event("built", rc, 0, p->compiled.kernels[0].name);
     a740_mutex_unlock(&p->lock);
 
     if (pfn_notify) pfn_notify(p, user_data);
@@ -1320,6 +1536,7 @@ cl_kernel CL_API_CALL a740_clCreateKernel(cl_program p, const char *kernel_name,
         }
     }
     if (found == UINT32_MAX) {
+        trace_cl_event("kernel", CL_INVALID_KERNEL_NAME, 0, kernel_name);
         if (errcode_ret) *errcode_ret = CL_INVALID_KERNEL_NAME;
         return NULL;
     }
@@ -1330,6 +1547,7 @@ cl_kernel CL_API_CALL a740_clCreateKernel(cl_program p, const char *kernel_name,
     }
     k->dispatch = &g_a740_icd_dispatch;
     k->magic = A740_CL_MAGIC_KERNEL;
+    atomic_init(&k->traced_group, false);
     atomic_init(&k->refcnt, 1);
     k->program = p;
     atomic_fetch_add(&p->refcnt, 1);
@@ -1391,60 +1609,47 @@ cl_int CL_API_CALL a740_clSetKernelArg(cl_kernel k, cl_uint arg_index, size_t ar
     if (arg_index >= ck->num_args) return CL_INVALID_ARG_INDEX;
 
     const a740_cl_arg_meta_t *am = &ck->args[arg_index];
-    a740_mutex_lock(&k->lock);
-    a740_kernel_arg_val_t *av = &k->arg_vals[arg_index];
-    memset(av, 0, sizeof(*av));
-
+    /* Commit only validated arguments. A rejected update must not erase a
+     * previous binding or leave a partially initialized GPU address. */
+    a740_kernel_arg_val_t arg = {0};
     if (am->kind == A740_ARG_LOCAL_PTR) {
-        if (arg_value != NULL || arg_size == 0) {
-            a740_mutex_unlock(&k->lock);
-            return CL_INVALID_ARG_VALUE;
-        }
-        av->local_size = arg_size;
-        av->is_set = true;
+        if (arg_value) return CL_INVALID_ARG_VALUE;
+        if (!arg_size) return CL_INVALID_ARG_SIZE;
+        arg.local_size = arg_size;
     } else if (am->kind == A740_ARG_GLOBAL_PTR || am->kind == A740_ARG_CONSTANT_PTR || am->kind == A740_ARG_IMAGE) {
-        if (arg_size != sizeof(cl_mem)) {
-            a740_mutex_unlock(&k->lock);
-            return CL_INVALID_ARG_SIZE;
-        }
-        cl_mem mem = arg_value ? *(const cl_mem *)arg_value : NULL;
-        if (mem && mem->magic != A740_CL_MAGIC_MEM) {
-            a740_mutex_unlock(&k->lock);
+        if (arg_size != sizeof(cl_mem)) return CL_INVALID_ARG_SIZE;
+        if (arg_value) memcpy(&arg.mem_obj, arg_value, sizeof(cl_mem));
+        cl_mem mem = arg.mem_obj;
+        /* OpenCL allows NULL global/constant buffer arguments. */
+        if (!mem && am->kind == A740_ARG_IMAGE) return CL_INVALID_MEM_OBJECT;
+        if (mem && (mem->magic != A740_CL_MAGIC_MEM || mem->context != k->program->context ||
+                    (mem->type == CL_MEM_OBJECT_BUFFER) != (am->kind != A740_ARG_IMAGE)))
             return CL_INVALID_MEM_OBJECT;
-        }
-        av->mem_obj = mem;
-        av->is_set = true;
     } else if (am->kind == A740_ARG_SAMPLER) {
-        if (arg_size != sizeof(cl_sampler) || !arg_value) {
-            a740_mutex_unlock(&k->lock);
-            return CL_INVALID_ARG_SIZE;
-        }
-        av->sampler = *(const cl_sampler *)arg_value;
-        av->is_set = true;
+        if (arg_size != sizeof(cl_sampler)) return CL_INVALID_ARG_SIZE;
+        if (arg_value) memcpy(&arg.sampler, arg_value, sizeof(cl_sampler));
+        if (!arg.sampler || arg.sampler->magic != A740_CL_MAGIC_SAMPLER ||
+            arg.sampler->context != k->program->context) return CL_INVALID_SAMPLER;
     } else {
-        if (!arg_value || arg_size == 0 || arg_size > sizeof(av->scalar_bytes)) {
-            a740_mutex_unlock(&k->lock);
+        if (!arg_value) return CL_INVALID_ARG_VALUE;
+        if (!arg_size || arg_size != am->size_bytes || arg_size > sizeof(arg.scalar_bytes))
             return CL_INVALID_ARG_SIZE;
-        }
-        memcpy(av->scalar_bytes, arg_value, arg_size);
-        av->scalar_size = arg_size;
-        av->is_set = true;
+        memcpy(arg.scalar_bytes, arg_value, arg_size);
+        arg.scalar_size = arg_size;
     }
+    arg.is_set = true;
+    a740_mutex_lock(&k->lock);
+    k->arg_vals[arg_index] = arg;
     a740_mutex_unlock(&k->lock);
     return CL_SUCCESS;
 }
 
 cl_int CL_API_CALL a740_clSetKernelArgSVMPointer(cl_kernel k, cl_uint arg_index, const void *arg_value) {
+    (void)arg_value;
     if (!k || k->magic != A740_CL_MAGIC_KERNEL) return CL_INVALID_KERNEL;
     const a740_cl_compiled_kernel_t *ck = &k->program->compiled.kernels[k->kernel_index];
     if (arg_index >= ck->num_args) return CL_INVALID_ARG_INDEX;
-    a740_mutex_lock(&k->lock);
-    a740_kernel_arg_val_t *av = &k->arg_vals[arg_index];
-    memset(av, 0, sizeof(*av));
-    av->svm_ptr = (uint64_t)(uintptr_t)arg_value;
-    av->is_set = true;
-    a740_mutex_unlock(&k->lock);
-    return CL_SUCCESS;
+    return CL_INVALID_OPERATION;
 }
 
 cl_int CL_API_CALL a740_clGetKernelInfo(cl_kernel k, cl_kernel_info param, size_t sz, void *val, size_t *ret) {
@@ -1482,7 +1687,7 @@ cl_int CL_API_CALL a740_clGetKernelWorkGroupInfo(cl_kernel k, cl_device_id dev, 
     if (!k || k->magic != A740_CL_MAGIC_KERNEL) return CL_INVALID_KERNEL;
     const a740_cl_compiled_kernel_t *ck = &k->program->compiled.kernels[k->kernel_index];
     switch (param) {
-        case CL_KERNEL_WORK_GROUP_SIZE: return ret_sz(1024u, sz, val, ret);
+        case CL_KERNEL_WORK_GROUP_SIZE: return ret_sz(kernel_wg_limit(ck), sz, val, ret);
         case CL_KERNEL_COMPILE_WORK_GROUP_SIZE: {
             size_t r[3] = { ck->reqd_wg_size[0], ck->reqd_wg_size[1], ck->reqd_wg_size[2] };
             return ret_info(r, sizeof(r), sz, val, ret);
@@ -1504,17 +1709,15 @@ cl_int CL_API_CALL a740_clEnqueueReadBuffer(cl_command_queue q, cl_mem buffer, c
     (void)blocking_read;
     if (!q || q->magic != A740_CL_MAGIC_QUEUE) return CL_INVALID_COMMAND_QUEUE;
     if (!buffer || buffer->magic != A740_CL_MAGIC_MEM) return CL_INVALID_MEM_OBJECT;
-    if (!ptr || offset + size > buffer->size) return CL_INVALID_VALUE;
+    if (!ptr || !mem_range(buffer, offset, size)) return CL_INVALID_VALUE;
     cl_int wrc = wait_queue(q, n_wait, wait_list);
     if (wrc != CL_SUCCESS) return wrc;
 
+    cl_mem root = mem_root(buffer);
+    if (!mem_begin(root, A740_MSM_PREP_READ)) return CL_OUT_OF_RESOURCES;
+    mem_transfer(root, buffer->offset + offset, (void *)ptr, size, false);
+    if (!mem_end(root)) return CL_OUT_OF_RESOURCES;
     cl_event ev = event ? event_create(q->context, q, CL_COMMAND_READ_BUFFER, false) : NULL;
-    size_t root_off = 0;
-    a740_kmd_bo_t *bo = mem_root_bo(buffer, &root_off);
-    a740_kmd_bo_cpu_prep(q->device->kmd, bo, A740_MSM_PREP_READ, 30000ULL);
-    memcpy(ptr, (const uint8_t *)bo->cpu_ptr + root_off + offset, size);
-    a740_kmd_bo_cpu_fini(q->device->kmd, bo);
-
     if (ev) { event_complete(ev, CL_COMPLETE); *event = ev; }
     return CL_SUCCESS;
 }
@@ -1525,17 +1728,15 @@ cl_int CL_API_CALL a740_clEnqueueWriteBuffer(cl_command_queue q, cl_mem buffer, 
     (void)blocking_write;
     if (!q || q->magic != A740_CL_MAGIC_QUEUE) return CL_INVALID_COMMAND_QUEUE;
     if (!buffer || buffer->magic != A740_CL_MAGIC_MEM) return CL_INVALID_MEM_OBJECT;
-    if (!ptr || offset + size > buffer->size) return CL_INVALID_VALUE;
+    if (!ptr || !mem_range(buffer, offset, size)) return CL_INVALID_VALUE;
     cl_int wrc = wait_queue(q, n_wait, wait_list);
     if (wrc != CL_SUCCESS) return wrc;
 
+    cl_mem root = mem_root(buffer);
+    if (!mem_begin(root, A740_MSM_PREP_WRITE)) return CL_OUT_OF_RESOURCES;
+    mem_transfer(root, buffer->offset + offset, (void *)ptr, size, true);
+    if (!mem_end(root)) return CL_OUT_OF_RESOURCES;
     cl_event ev = event ? event_create(q->context, q, CL_COMMAND_WRITE_BUFFER, false) : NULL;
-    size_t root_off = 0;
-    a740_kmd_bo_t *bo = mem_root_bo(buffer, &root_off);
-    a740_kmd_bo_cpu_prep(q->device->kmd, bo, A740_MSM_PREP_WRITE, 30000ULL);
-    memcpy((uint8_t *)bo->cpu_ptr + root_off + offset, ptr, size);
-    a740_kmd_bo_cpu_fini(q->device->kmd, bo);
-
     if (ev) { event_complete(ev, CL_COMPLETE); *event = ev; }
     return CL_SUCCESS;
 }
@@ -1546,21 +1747,27 @@ cl_int CL_API_CALL a740_clEnqueueCopyBuffer(cl_command_queue q, cl_mem src_buffe
     if (!q || q->magic != A740_CL_MAGIC_QUEUE) return CL_INVALID_COMMAND_QUEUE;
     if (!src_buffer || src_buffer->magic != A740_CL_MAGIC_MEM || !dst_buffer || dst_buffer->magic != A740_CL_MAGIC_MEM)
         return CL_INVALID_MEM_OBJECT;
-    if (src_offset + size > src_buffer->size || dst_offset + size > dst_buffer->size) return CL_INVALID_VALUE;
+    if (!mem_range(src_buffer, src_offset, size) || !mem_range(dst_buffer, dst_offset, size)) return CL_INVALID_VALUE;
     cl_int wrc = wait_queue(q, n_wait, wait_list);
     if (wrc != CL_SUCCESS) return wrc;
-
+    cl_mem src = mem_root(src_buffer), dst = mem_root(dst_buffer);
+    size_t so = src_buffer->offset + src_offset, d = dst_buffer->offset + dst_offset;
+    if (src == dst && so < d + size && d < so + size) return CL_MEM_COPY_OVERLAP;
+    if (!mem_begin(src, A740_MSM_PREP_READ | (src == dst ? A740_MSM_PREP_WRITE : 0u))) return CL_OUT_OF_RESOURCES;
+    if (dst != src && !mem_begin(dst, A740_MSM_PREP_WRITE)) {
+        mem_end(src);
+        return CL_OUT_OF_RESOURCES;
+    }
+    while (size) {
+        size_t n = size;
+        const void *p = mem_span(src, so, &n);
+        void *out = mem_span(dst, d, &n);
+        memcpy(out, p, n);
+        so += n; d += n; size -= n;
+    }
+    bool ok = dst == src || mem_end(dst);
+    if (!mem_end(src) || !ok) return CL_OUT_OF_RESOURCES;
     cl_event ev = event ? event_create(q->context, q, CL_COMMAND_COPY_BUFFER, false) : NULL;
-    size_t soff = 0, doff = 0;
-    a740_kmd_bo_t *sbo = mem_root_bo(src_buffer, &soff);
-    a740_kmd_bo_t *dbo = mem_root_bo(dst_buffer, &doff);
-    a740_kmd_bo_cpu_prep(q->device->kmd, sbo, A740_MSM_PREP_READ, 30000ULL);
-    a740_kmd_bo_cpu_prep(q->device->kmd, dbo, A740_MSM_PREP_WRITE, 30000ULL);
-    memmove((uint8_t *)dbo->cpu_ptr + doff + dst_offset,
-            (const uint8_t *)sbo->cpu_ptr + soff + src_offset, size);
-    a740_kmd_bo_cpu_fini(q->device->kmd, dbo);
-    a740_kmd_bo_cpu_fini(q->device->kmd, sbo);
-
     if (ev) { event_complete(ev, CL_COMPLETE); *event = ev; }
     return CL_SUCCESS;
 }
@@ -1570,21 +1777,18 @@ cl_int CL_API_CALL a740_clEnqueueFillBuffer(cl_command_queue q, cl_mem buffer, c
                                             cl_uint n_wait, const cl_event *wait_list, cl_event *event) {
     if (!q || q->magic != A740_CL_MAGIC_QUEUE) return CL_INVALID_COMMAND_QUEUE;
     if (!buffer || buffer->magic != A740_CL_MAGIC_MEM) return CL_INVALID_MEM_OBJECT;
-    if (!pattern || pattern_size == 0 || (size % pattern_size) != 0 || offset + size > buffer->size)
-        return CL_INVALID_VALUE;
+    if (!pattern || !pattern_size || pattern_size > 128 || (pattern_size & (pattern_size - 1)) ||
+        offset % pattern_size || size % pattern_size || !mem_range(buffer, offset, size)) return CL_INVALID_VALUE;
     cl_int wrc = wait_queue(q, n_wait, wait_list);
     if (wrc != CL_SUCCESS) return wrc;
-
+    cl_mem root = mem_root(buffer);
+    if (!mem_begin(root, A740_MSM_PREP_WRITE)) return CL_OUT_OF_RESOURCES;
+    uint8_t tile[1024];
+    for (size_t j = 0; j < sizeof(tile); j += pattern_size) memcpy(tile+j, pattern, pattern_size);
+    for (size_t i = 0; i < size; i += sizeof(tile))
+        mem_transfer(root, buffer->offset + offset + i, tile, size-i < sizeof(tile) ? size-i : sizeof(tile), true);
+    if (!mem_end(root)) return CL_OUT_OF_RESOURCES;
     cl_event ev = event ? event_create(q->context, q, CL_COMMAND_FILL_BUFFER, false) : NULL;
-    size_t roff = 0;
-    a740_kmd_bo_t *bo = mem_root_bo(buffer, &roff);
-    a740_kmd_bo_cpu_prep(q->device->kmd, bo, A740_MSM_PREP_WRITE, 30000ULL);
-    uint8_t *dst = (uint8_t *)bo->cpu_ptr + roff + offset;
-    for (size_t i = 0; i < size; i += pattern_size) {
-        memcpy(dst + i, pattern, pattern_size);
-    }
-    a740_kmd_bo_cpu_fini(q->device->kmd, bo);
-
     if (ev) { event_complete(ev, CL_COMPLETE); *event = ev; }
     return CL_SUCCESS;
 }
@@ -1595,18 +1799,37 @@ void *CL_API_CALL a740_clEnqueueMapBuffer(cl_command_queue q, cl_mem buffer, cl_
     (void)blocking_map;
     if (!q || q->magic != A740_CL_MAGIC_QUEUE) { if (errcode_ret) *errcode_ret = CL_INVALID_COMMAND_QUEUE; return NULL; }
     if (!buffer || buffer->magic != A740_CL_MAGIC_MEM) { if (errcode_ret) *errcode_ret = CL_INVALID_MEM_OBJECT; return NULL; }
-    if (offset + size > buffer->size) { if (errcode_ret) *errcode_ret = CL_INVALID_VALUE; return NULL; }
+    if (!mem_range(buffer, offset, size)) { if (errcode_ret) *errcode_ret = CL_INVALID_VALUE; return NULL; }
     cl_int wrc = wait_queue(q, n_wait, wait_list);
     if (wrc != CL_SUCCESS) { if (errcode_ret) *errcode_ret = wrc; return NULL; }
-
-    cl_event ev = event ? event_create(q->context, q, CL_COMMAND_MAP_BUFFER, false) : NULL;
-    size_t roff = 0;
-    a740_kmd_bo_t *bo = mem_root_bo(buffer, &roff);
-    uint32_t op = ((map_flags & CL_MAP_READ) ? A740_MSM_PREP_READ : 0u) |
-                  ((map_flags & (CL_MAP_WRITE | CL_MAP_WRITE_INVALIDATE_REGION)) ? A740_MSM_PREP_WRITE : 0u);
-    a740_kmd_bo_cpu_prep(q->device->kmd, bo, op ? op : A740_MSM_PREP_READ, 30000ULL);
+    cl_mem root = mem_root(buffer);
+    struct a740_map *item = calloc(1, sizeof(*item));
+    if (!item) { if (errcode_ret) *errcode_ret = CL_OUT_OF_HOST_MEMORY; return NULL; }
+    item->offset = buffer->offset + offset;
+    item->size = size;
+    item->write = (map_flags & (CL_MAP_WRITE | CL_MAP_WRITE_INVALIDATE_REGION)) != 0;
+    size_t n = size;
+    item->ptr = mem_span(root, item->offset, &n);
+    item->staged = n < size || root->host_ptr != NULL;
+    item->owns_ptr = item->staged && !root->host_ptr;
+    if (root->host_ptr) item->ptr = (uint8_t *)root->host_ptr + item->offset;
+    else if (item->owns_ptr) item->ptr = malloc(size);
+    uint32_t op = (item->write ? A740_MSM_PREP_WRITE : 0u) |
+                  ((map_flags & CL_MAP_WRITE_INVALIDATE_REGION) ? 0u : A740_MSM_PREP_READ);
+    if (!item->ptr || !mem_begin(root, op)) {
+        if (item->owns_ptr) free(item->ptr);
+        free(item);
+        if (errcode_ret) *errcode_ret = CL_MAP_FAILURE;
+        return NULL;
+    }
+    if (item->staged && (op & A740_MSM_PREP_READ)) mem_transfer(root, item->offset, item->ptr, size, false);
+    void *mapped = item->ptr;
+    a740_mutex_lock(&buffer->lock);
+    item->next = buffer->maps;
+    buffer->maps = item;
     buffer->map_count++;
-    void *mapped = (uint8_t *)bo->cpu_ptr + roff + offset;
+    a740_mutex_unlock(&buffer->lock);
+    cl_event ev = event ? event_create(q->context, q, CL_COMMAND_MAP_BUFFER, false) : NULL;
     if (ev) { event_complete(ev, CL_COMPLETE); *event = ev; }
     if (errcode_ret) *errcode_ret = CL_SUCCESS;
     return mapped;
@@ -1614,17 +1837,29 @@ void *CL_API_CALL a740_clEnqueueMapBuffer(cl_command_queue q, cl_mem buffer, cl_
 
 cl_int CL_API_CALL a740_clEnqueueUnmapMemObject(cl_command_queue q, cl_mem memobj, void *mapped_ptr,
                                                 cl_uint n_wait, const cl_event *wait_list, cl_event *event) {
-    (void)mapped_ptr;
     if (!q || q->magic != A740_CL_MAGIC_QUEUE) return CL_INVALID_COMMAND_QUEUE;
     if (!memobj || memobj->magic != A740_CL_MAGIC_MEM) return CL_INVALID_MEM_OBJECT;
     cl_int wrc = wait_queue(q, n_wait, wait_list);
     if (wrc != CL_SUCCESS) return wrc;
 
+    a740_mutex_lock(&memobj->lock);
+    struct a740_map **link = &memobj->maps;
+    while (*link && (*link)->ptr != mapped_ptr) link = &(*link)->next;
+    struct a740_map *item = *link;
+    if (item) {
+        *link = item->next;
+        memobj->map_count--;
+    }
+    a740_mutex_unlock(&memobj->lock);
+    if (!item) return CL_INVALID_VALUE;
+    cl_mem root = mem_root(memobj);
+    if (item->staged) {
+        if (item->write) mem_transfer(root, item->offset, item->ptr, item->size, true);
+        if (item->owns_ptr) free(item->ptr);
+    }
+    free(item);
+    if (!mem_end(root)) return CL_OUT_OF_RESOURCES;
     cl_event ev = event ? event_create(q->context, q, CL_COMMAND_UNMAP_MEM_OBJECT, false) : NULL;
-    size_t roff = 0;
-    a740_kmd_bo_t *bo = mem_root_bo(memobj, &roff);
-    if (memobj->map_count > 0) memobj->map_count--;
-    a740_kmd_bo_cpu_fini(q->device->kmd, bo);
     if (ev) { event_complete(ev, CL_COMPLETE); *event = ev; }
     return CL_SUCCESS;
 }
@@ -1669,19 +1904,28 @@ cl_int CL_API_CALL a740_clEnqueueNDRangeKernel(cl_command_queue q, cl_kernel k, 
     cl_int wrc = wait_queue(q, n_wait, wait_list);
     if (wrc != CL_SUCCESS) return wrc;
 
+    if (k->program->context != q->context) return CL_INVALID_CONTEXT;
+    if (k->kernel_index >= k->program->num_kernel_bos || k->kernel_index >= k->program->compiled.num_kernels)
+        return CL_INVALID_PROGRAM_EXECUTABLE;
     const a740_cl_compiled_kernel_t *ck = &k->program->compiled.kernels[k->kernel_index];
-    if (k->kernel_index >= k->program->num_kernel_bos) return CL_INVALID_PROGRAM_EXECUTABLE;
+    if (ck->static_local_bytes > 32768u || ck->num_tex > 16u || ck->num_samp > 16u || ck->num_uav > 16u)
+        return CL_OUT_OF_RESOURCES;
 
+    uint32_t limit = kernel_wg_limit(ck);
+    if (!limit) return CL_OUT_OF_RESOURCES;
     uint32_t gsz[3] = { 1u, 1u, 1u };
     uint32_t lsz[3] = { 1u, 1u, 1u };
     uint32_t goff[3] = { 0u, 0u, 0u };
     for (cl_uint d = 0; d < work_dim; d++) {
-        if (global_work_size[d] == 0) return CL_INVALID_GLOBAL_WORK_SIZE;
+        if (!global_work_size[d] || global_work_size[d] > UINT32_MAX) return CL_INVALID_GLOBAL_WORK_SIZE;
         gsz[d] = (uint32_t)global_work_size[d];
-        if (global_work_offset) goff[d] = (uint32_t)global_work_offset[d];
+        if (global_work_offset) {
+            if (global_work_offset[d] > UINT32_MAX - gsz[d]) return CL_INVALID_GLOBAL_OFFSET;
+            goff[d] = (uint32_t)global_work_offset[d];
+        }
         if (local_work_size) {
-            if (local_work_size[d] == 0 || (gsz[d] % (uint32_t)local_work_size[d]) != 0)
-                return CL_INVALID_WORK_GROUP_SIZE;
+            if (local_work_size[d] > UINT32_MAX) return CL_INVALID_WORK_ITEM_SIZE;
+            if (!local_work_size[d]) return CL_INVALID_WORK_GROUP_SIZE;
             lsz[d] = (uint32_t)local_work_size[d];
         } else if (ck->reqd_wg_size[d] > 0) {
             lsz[d] = ck->reqd_wg_size[d];
@@ -1694,7 +1938,25 @@ cl_int CL_API_CALL a740_clEnqueueNDRangeKernel(cl_command_queue q, cl_kernel k, 
             lsz[d] = best;
         }
     }
-    if ((uint64_t)lsz[0] * lsz[1] * lsz[2] > 1024ULL) return CL_INVALID_WORK_GROUP_SIZE;
+    cl_int group_error = CL_SUCCESS;
+    uint32_t items = 1;
+    for (unsigned d = 0; d < 3; ++d) {
+        if (lsz[d] > (d == 2 ? 64u : A740_DEVICE_WG_MAX)) {
+            group_error = CL_INVALID_WORK_ITEM_SIZE;
+            break;
+        }
+        items *= lsz[d];
+        if (gsz[d] % lsz[d] || (ck->reqd_wg_size[d] && ck->reqd_wg_size[d] != lsz[d]))
+            return CL_INVALID_WORK_GROUP_SIZE;
+    }
+    if (items > limit && group_error == CL_SUCCESS) group_error = CL_INVALID_WORK_GROUP_SIZE;
+    if (group_error != CL_SUCCESS) {
+        char detail[256];
+        snprintf(detail, sizeof(detail), "%.127s local=%u,%u,%u limit=%u regs=%u barrier=%u",
+                 ck->name, lsz[0], lsz[1], lsz[2], limit, ck->full_regs, (unsigned)ck->uses_barrier);
+        trace_cl_event("group-rejected", group_error, 0, detail);
+        return group_error;
+    }
 
     uint32_t ngroups[3] = { gsz[0] / lsz[0], gsz[1] / lsz[1], gsz[2] / lsz[2] };
 
@@ -1714,10 +1976,11 @@ cl_int CL_API_CALL a740_clEnqueueNDRangeKernel(cl_command_queue q, cl_kernel k, 
     const_dwords[A740_C_NUM_GROUPS_Y]  = ngroups[1];
     const_dwords[A740_C_NUM_GROUPS_Z]  = ngroups[2];
 
-    a740_kmd_bo_ref_t bo_refs[A740_CL_MAX_ARGS + 4u];
+    a740_kmd_bo_ref_t bo_refs[2u * A740_CL_MAX_ARGS + 4u];
     uint32_t nr_refs = 0;
 
     const a740_kmd_bo_t *shader_bo = &k->program->kernel_bos[k->kernel_index];
+    if (!shader_bo->gpu_va || !shader_bo->handle) return CL_INVALID_PROGRAM_EXECUTABLE;
     bo_refs[nr_refs].handle = shader_bo->handle;
     bo_refs[nr_refs].gpu_va = shader_bo->gpu_va;
     bo_refs[nr_refs].flags = A740_MSM_SUBMIT_BO_READ;
@@ -1730,8 +1993,18 @@ cl_int CL_API_CALL a740_clEnqueueNDRangeKernel(cl_command_queue q, cl_kernel k, 
     if (has_descs) {
         if (a740_kmd_bo_alloc(q->device->kmd, 4096u, A740_MSM_BO_CACHED_COHERENT, &desc_bo) != 0)
             return CL_OUT_OF_RESOURCES;
-        a740_kmd_bo_cpu_prep(q->device->kmd, &desc_bo, A740_MSM_PREP_WRITE, 5000ULL);
+        if (!desc_bo.gpu_va || !desc_bo.cpu_ptr ||
+            a740_kmd_bo_cpu_prep(q->device->kmd, &desc_bo, A740_MSM_PREP_WRITE, 5000ULL) != 0) {
+            a740_kmd_bo_free(q->device->kmd, &desc_bo);
+            return CL_OUT_OF_RESOURCES;
+        }
         memset(desc_bo.cpu_ptr, 0, 4096u);
+        for (uint32_t i = 0; i < ck->num_samp; ++i) {
+            if (!ck->inline_samplers[i].filter) continue;
+            uint32_t *slot = (uint32_t *)((uint8_t *)desc_bo.cpu_ptr + 2048u) + 4u * i;
+            a740_pack_tex_sampler_desc(slot, ck->inline_samplers[i].normalized,
+                                       ck->inline_samplers[i].address, ck->inline_samplers[i].filter);
+        }
         bo_refs[nr_refs].handle = desc_bo.handle;
         bo_refs[nr_refs].gpu_va = desc_bo.gpu_va;
         bo_refs[nr_refs].flags = A740_MSM_SUBMIT_BO_READ;
@@ -1745,24 +2018,40 @@ cl_int CL_API_CALL a740_clEnqueueNDRangeKernel(cl_command_queue q, cl_kernel k, 
     for (uint32_t i = 0; i < ck->num_args; i++) {
         const a740_cl_arg_meta_t *am = &ck->args[i];
         const a740_kernel_arg_val_t *av = &k->arg_vals[i];
-        if (!av->is_set) {
+        uint32_t cidx = am->const_scalar;
+        cl_int arg_error = CL_SUCCESS;
+        if (!av->is_set) arg_error = CL_INVALID_KERNEL_ARGS;
+        else if (cidx < A740_C_ARG_BASE_SCALAR || cidx >= 256u || !am->const_dwords ||
+                 am->const_dwords > 256u - cidx || av->scalar_size > am->const_dwords * 4u ||
+                 (am->kind == A740_ARG_IMAGE && am->const_dwords != 4u) ||
+                 ((am->kind == A740_ARG_GLOBAL_PTR || am->kind == A740_ARG_CONSTANT_PTR) && am->const_dwords != 2u))
+            arg_error = CL_INVALID_PROGRAM_EXECUTABLE;
+        else if (am->kind == A740_ARG_LOCAL_PTR && av->local_size > 32768u - ((total_local_bytes + 15u) & ~15u))
+            arg_error = CL_OUT_OF_RESOURCES;
+        else if (av->mem_obj && !mem_valid(av->mem_obj)) arg_error = CL_INVALID_MEM_OBJECT;
+        if (arg_error != CL_SUCCESS) {
+            trace_cl_event("argument", arg_error, 0, ck->name);
             a740_mutex_unlock(&k->lock);
             if (has_descs) { a740_kmd_bo_cpu_fini(q->device->kmd, &desc_bo); a740_kmd_bo_free(q->device->kmd, &desc_bo); }
-            return CL_INVALID_KERNEL_ARGS;
+            return arg_error;
         }
-        uint32_t cidx = am->const_scalar;
         if (am->kind == A740_ARG_LOCAL_PTR) {
             uint32_t aligned_off = (total_local_bytes + 15u) & ~15u;
             if (cidx < 256u) const_dwords[cidx] = aligned_off;
             total_local_bytes = aligned_off + (uint32_t)av->local_size;
         } else if (am->kind == A740_ARG_IMAGE) {
             if (av->mem_obj) {
-                size_t roff = 0;
-                a740_kmd_bo_t *mbo = mem_root_bo(av->mem_obj, &roff);
+                size_t roff = av->mem_obj->offset;
+                cl_mem root = mem_root(av->mem_obj);
+                a740_kmd_bo_t *mbo = &root->bo;
                 uint64_t va = mbo->gpu_va + roff;
                 bo_refs[nr_refs].handle = mbo->handle;
                 bo_refs[nr_refs].gpu_va = mbo->gpu_va;
                 bo_refs[nr_refs].flags = A740_MSM_SUBMIT_BO_READ | (am->is_image_write ? A740_MSM_SUBMIT_BO_WRITE : 0u);
+                if (root->tail.handle) {
+                    bo_refs[nr_refs+1] = (a740_kmd_bo_ref_t){root->tail.handle, root->tail.gpu_va, bo_refs[nr_refs].flags};
+                    nr_refs++;
+                }
                 nr_refs++;
                 uint32_t w = (uint32_t)(av->mem_obj->img_desc.image_width ? av->mem_obj->img_desc.image_width : 1u);
                 uint32_t h = (uint32_t)(av->mem_obj->img_desc.image_height ? av->mem_obj->img_desc.image_height : 1u);
@@ -1790,14 +2079,19 @@ cl_int CL_API_CALL a740_clEnqueueNDRangeKernel(cl_command_queue q, cl_kernel k, 
                                            av->sampler->addressing_mode, av->sampler->filter_mode);
             }
         } else if (am->kind == A740_ARG_GLOBAL_PTR || am->kind == A740_ARG_CONSTANT_PTR) {
-            uint64_t va = av->svm_ptr;
+            uint64_t va = 0;
             if (av->mem_obj) {
-                size_t roff = 0;
-                a740_kmd_bo_t *mbo = mem_root_bo(av->mem_obj, &roff);
+                size_t roff = av->mem_obj->offset;
+                cl_mem root = mem_root(av->mem_obj);
+                a740_kmd_bo_t *mbo = &root->bo;
                 va = mbo->gpu_va + roff;
                 bo_refs[nr_refs].handle = mbo->handle;
                 bo_refs[nr_refs].gpu_va = mbo->gpu_va;
                 bo_refs[nr_refs].flags = A740_MSM_SUBMIT_BO_READ | A740_MSM_SUBMIT_BO_WRITE;
+                if (root->tail.handle) {
+                    bo_refs[nr_refs+1] = (a740_kmd_bo_ref_t){root->tail.handle, root->tail.gpu_va, bo_refs[nr_refs].flags};
+                    nr_refs++;
+                }
                 nr_refs++;
             }
             if (cidx + 1u < 256u) {
@@ -1813,10 +2107,8 @@ cl_int CL_API_CALL a740_clEnqueueNDRangeKernel(cl_command_queue q, cl_kernel k, 
         if (cidx + am->const_dwords > max_const_scalar) max_const_scalar = cidx + am->const_dwords;
     }
     a740_mutex_unlock(&k->lock);
-    if (has_descs) a740_kmd_bo_cpu_fini(q->device->kmd, &desc_bo);
-
-    if (total_local_bytes > 32768u) {
-        if (has_descs) a740_kmd_bo_free(q->device->kmd, &desc_bo);
+    if (has_descs && a740_kmd_bo_cpu_fini(q->device->kmd, &desc_bo) != 0) {
+        a740_kmd_bo_free(q->device->kmd, &desc_bo);
         return CL_OUT_OF_RESOURCES;
     }
 
@@ -1835,7 +2127,7 @@ cl_int CL_API_CALL a740_clEnqueueNDRangeKernel(cl_command_queue q, cl_kernel k, 
     desc.branchstack = ck->branchstack;
     desc.local_mem_bytes = total_local_bytes;
     desc.constlen_vec4s = (max_const_scalar + 3u) / 4u;
-    desc.thread128 = (ck->full_regs <= 12u);
+    desc.thread128 = prefer_wave128(ck);
     if (has_descs) {
         desc.tex_desc_va = desc_bo.gpu_va;
         desc.num_tex = ck->num_tex;
@@ -1856,7 +2148,7 @@ cl_int CL_API_CALL a740_clEnqueueNDRangeKernel(cl_command_queue q, cl_kernel k, 
     cl_event ev = event ? event_create(q->context, q, CL_COMMAND_NDRANGE_KERNEL, false) : NULL;
     cl_int rc = CL_OUT_OF_RESOURCES;
     a740_mutex_lock(&q->lock);
-    if (q->dispatch_error != CL_SUCCESS) goto done;
+    if (q->dispatch_error != CL_SUCCESS || atomic_load(&q->device->lost)) goto done;
     if (event && !ev) {
         rc = CL_OUT_OF_HOST_MEMORY;
         goto done;
@@ -1867,13 +2159,41 @@ cl_int CL_API_CALL a740_clEnqueueNDRangeKernel(cl_command_queue q, cl_kernel k, 
     if (a740_kmd_bo_cpu_fini(q->device->kmd, &cmd_bo) != 0 || em_rc != 0) goto done;
 
     if (ev) ev->t_submit = a740_cl_now_ns();
+    /* Opt-in only. Flush before submission so a reset leaves a useful record.
+     * Never log buffer addresses, contents, or kernel source. */
+    const char *trace = getenv("A740_CL_TRACE");
+    if (trace && !strcmp(trace, "1")) {
+        fprintf(stderr, "A740_CL submit %.*s global=%u,%u,%u local=%u,%u,%u regs=%u local_bytes=%u refs=%u ib_dw=%u\n",
+                (int)sizeof(ck->name), ck->name, gsz[0], gsz[1], gsz[2], lsz[0], lsz[1], lsz[2],
+                ck->full_regs, total_local_bytes, nr_refs, pm4.len);
+        fflush(stderr);
+    }
+    if (ck->uses_barrier && !atomic_exchange(&k->traced_group, true)) {
+        char detail[256];
+        snprintf(detail, sizeof(detail), "%.127s global=%u,%u,%u local=%u,%u,%u limit=%u regs=%u",
+                 ck->name, gsz[0], gsz[1], gsz[2], lsz[0], lsz[1], lsz[2], limit, ck->full_regs);
+        trace_cl_event("barrier-group", CL_SUCCESS, 0, detail);
+    }
     uint32_t fence = 0;
-    if (a740_kmd_submit_ib(q->device->kmd, &cmd_bo, 0u, pm4.len * 4u, bo_refs, nr_refs, &fence) != 0) goto done;
-    if (a740_kmd_wait_fence(q->device->kmd, fence, 30000ULL) != 0) {
-        /* Completion is unknown. Reject further commands and stale readback on this queue. */
-        q->dispatch_error = CL_OUT_OF_RESOURCES;
+    /* Serialize submit + wait across queues sharing the same hardware queue.
+     * A second queue must not submit between a timeout and its publication. */
+    a740_mutex_lock(&q->device->lock);
+    if (atomic_load(&q->device->lost)) {
+        a740_mutex_unlock(&q->device->lock);
         goto done;
     }
+    int submit_rc = a740_kmd_submit_ib(q->device->kmd, &cmd_bo, 0u, pm4.len * 4u, bo_refs, nr_refs, &fence);
+    int wait_rc = submit_rc ? 0 : a740_kmd_wait_fence(q->device->kmd, fence, 30000ULL);
+    /* WDDM transport failure, hardware error or timeout. Ordinary resource
+     * errors (e.g. -ENOMEM and -EAGAIN) do not invalidate the device. */
+    if (wait_rc || submit_rc == -1 || submit_rc == -5 || submit_rc == -62 || submit_rc == -110) {
+        atomic_store(&q->device->lost, true);
+        q->dispatch_error = CL_OUT_OF_RESOURCES;
+        trace_cl_event(wait_rc ? "fence-failed" : "submit-failed", wait_rc ? wait_rc : submit_rc, 0, ck->name);
+    }
+    a740_mutex_unlock(&q->device->lock);
+    if (wait_rc || submit_rc) goto done;
+    if (!q->cold_start_emitted) trace_cl_event("first-complete", CL_SUCCESS, 0, ck->name);
     q->cold_start_emitted = true;
     rc = CL_SUCCESS;
 done:
@@ -1881,6 +2201,7 @@ done:
     a740_kmd_bo_free(q->device->kmd, &cmd_bo);
     if (has_descs) a740_kmd_bo_free(q->device->kmd, &desc_bo);
     if (rc != CL_SUCCESS) {
+        trace_cl_event("dispatch", rc, 0, ck->name);
         if (ev) a740_clReleaseEvent(ev);
         return rc;
     }
@@ -2029,7 +2350,13 @@ cl_int CL_API_CALL a740_clGetHostTimer(cl_device_id dev, cl_ulong *host_timestam
 cl_int CL_API_CALL a740_clGetDeviceAndHostTimer(cl_device_id dev, cl_ulong *dev_ts, cl_ulong *host_ts) {
     if (!dev || dev->magic != A740_CL_MAGIC_DEVICE) return CL_INVALID_DEVICE;
     if (!dev_ts || !host_ts) return CL_INVALID_VALUE;
+    a740_mutex_lock(&dev->lock);
+    if (atomic_load(&dev->lost)) {
+        a740_mutex_unlock(&dev->lock);
+        return CL_OUT_OF_RESOURCES;
+    }
     *dev_ts = a740_kmd_get_timestamp_ns(dev->kmd);
+    a740_mutex_unlock(&dev->lock);
     *host_ts = a740_cl_now_ns();
     return CL_SUCCESS;
 }
@@ -2052,18 +2379,17 @@ cl_int CL_API_CALL a740_clEnqueueReadBufferRect(cl_command_queue q, cl_mem buf, 
     if (bsp == 0) bsp = reg[1] * brp;
     if (hrp == 0) hrp = reg[0];
     if (hsp == 0) hsp = reg[1] * hrp;
-    size_t roff = 0;
-    a740_kmd_bo_t *bo = mem_root_bo(buf, &roff);
-    a740_kmd_bo_cpu_prep(q->device->kmd, bo, A740_MSM_PREP_READ, 30000ULL);
+    cl_mem root = mem_root(buf);
+    if (!mem_begin(root, A740_MSM_PREP_READ)) return CL_OUT_OF_RESOURCES;
     for (size_t z = 0; z < reg[2]; z++) {
         for (size_t y = 0; y < reg[1]; y++) {
             size_t so = (boff[2] + z) * bsp + (boff[1] + y) * brp + boff[0];
             size_t ho = (hoff[2] + z) * hsp + (hoff[1] + y) * hrp + hoff[0];
-            if (so + reg[0] <= buf->size)
-                memcpy((uint8_t *)ptr + ho, (const uint8_t *)bo->cpu_ptr + roff + so, reg[0]);
+            if (!mem_range(buf, so, reg[0])) { mem_end(root); return CL_INVALID_VALUE; }
+            mem_transfer(root, buf->offset + so, (uint8_t *)ptr + ho, reg[0], false);
         }
     }
-    a740_kmd_bo_cpu_fini(q->device->kmd, bo);
+    if (!mem_end(root)) return CL_OUT_OF_RESOURCES;
     if (ev) { cl_event e = event_create(q->context, q, CL_COMMAND_READ_BUFFER_RECT, false); event_complete(e, CL_COMPLETE); *ev = e; }
     return CL_SUCCESS;
 }
@@ -2082,18 +2408,17 @@ cl_int CL_API_CALL a740_clEnqueueWriteBufferRect(cl_command_queue q, cl_mem buf,
     if (bsp == 0) bsp = reg[1] * brp;
     if (hrp == 0) hrp = reg[0];
     if (hsp == 0) hsp = reg[1] * hrp;
-    size_t roff = 0;
-    a740_kmd_bo_t *bo = mem_root_bo(buf, &roff);
-    a740_kmd_bo_cpu_prep(q->device->kmd, bo, A740_MSM_PREP_WRITE, 30000ULL);
+    cl_mem root = mem_root(buf);
+    if (!mem_begin(root, A740_MSM_PREP_WRITE)) return CL_OUT_OF_RESOURCES;
     for (size_t z = 0; z < reg[2]; z++) {
         for (size_t y = 0; y < reg[1]; y++) {
             size_t doff = (boff[2] + z) * bsp + (boff[1] + y) * brp + boff[0];
             size_t ho = (hoff[2] + z) * hsp + (hoff[1] + y) * hrp + hoff[0];
-            if (doff + reg[0] <= buf->size)
-                memcpy((uint8_t *)bo->cpu_ptr + roff + doff, (const uint8_t *)ptr + ho, reg[0]);
+            if (!mem_range(buf, doff, reg[0])) { mem_end(root); return CL_INVALID_VALUE; }
+            mem_transfer(root, buf->offset + doff, (uint8_t *)ptr + ho, reg[0], true);
         }
     }
-    a740_kmd_bo_cpu_fini(q->device->kmd, bo);
+    if (!mem_end(root)) return CL_OUT_OF_RESOURCES;
     if (ev) { cl_event e = event_create(q->context, q, CL_COMMAND_WRITE_BUFFER_RECT, false); event_complete(e, CL_COMPLETE); *ev = e; }
     return CL_SUCCESS;
 }
