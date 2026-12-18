@@ -255,6 +255,7 @@ typedef struct a740_mock_submit_record {
     uint32_t *ib_dwords;
     uint32_t  ib_len;
     uint32_t  nr_bos;
+    uint32_t  priority;
     uint32_t  fence;
 } a740_mock_submit_record_t;
 

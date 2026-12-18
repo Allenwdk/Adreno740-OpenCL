@@ -451,7 +451,7 @@ cl_int CL_API_CALL a740_clGetDeviceInfo(cl_device_id device, cl_device_info para
         case CL_DEVICE_QUEUE_ON_HOST_PROPERTIES: return ret_u64(CL_QUEUE_PROFILING_ENABLE | CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE, param_value_size, param_value, param_value_size_ret);
         case CL_DEVICE_NAME: return ret_str("Qualcomm Adreno 740 (SM8550 Native OpenCL)", param_value_size, param_value, param_value_size_ret);
         case CL_DEVICE_VENDOR: return ret_str("Qualcomm / SharkyWoA", param_value_size, param_value, param_value_size_ret);
-        case CL_DRIVER_VERSION: return ret_str("1.0.7-a740-native", param_value_size, param_value, param_value_size_ret);
+        case CL_DRIVER_VERSION: return ret_str("1.0.8-a740-native", param_value_size, param_value, param_value_size_ret);
         case CL_DEVICE_PROFILE: return ret_str("FULL_PROFILE", param_value_size, param_value, param_value_size_ret);
         case CL_DEVICE_VERSION: return ret_str("OpenCL 3.0 Adreno740 Native", param_value_size, param_value, param_value_size_ret);
         case CL_DEVICE_OPENCL_C_VERSION: return ret_str("OpenCL C 1.2 ", param_value_size, param_value, param_value_size_ret);

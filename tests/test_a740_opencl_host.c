@@ -800,6 +800,8 @@ int main(int argc, char **argv) {
 
     /* Verify exact A740 PM4 command stream submitted to KMD */
     assert(a740_mock_submit_count(dev->kmd) == 1u);
+    assert(a740_mock_last_submit(dev->kmd)->priority == 2u);
+    puts("[PASS] Compute uses the normal graphics FIFO below the compositor");
     verify_pm4_compute_ib(a740_mock_last_submit(dev->kmd));
 
     /* 7b. Dispatch Image2D + Sampler kernel (verifies SP_CS_TEXMEMOBJ_BASE / SAMPLER_BASE / UAV_BASE) */

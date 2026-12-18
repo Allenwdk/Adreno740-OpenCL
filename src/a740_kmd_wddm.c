@@ -12,6 +12,17 @@
 #include <string.h>
 #include <stdio.h>
 
+/* The KMD selects the first nonempty ring, without time slicing between
+ * priorities. A stream of compute jobs on ring 1 can starve an earlier
+ * graphics fence on ring 2 until the watchdog resets a busy GPU. Keep a
+ * dedicated submitqueue, but join the normal FIFO behind existing work.
+ * Ring 0 is still available for high-priority desktop composition. */
+static struct a740_drm_msm_submitqueue compute_queue_request(void) {
+    struct a740_drm_msm_submitqueue sq = {0};
+    sq.prio = 2u;
+    return sq;
+}
+
 #ifdef A740_CL_MOCK_KMD
 
 #include <time.h>
@@ -40,6 +51,7 @@ a740_kmd_dev_t *a740_kmd_open(void) {
     dev->info.va_size = 0x0000000F00000000ULL;
     dev->info.num_compute_units = 6u; /* 6 SPs on A740 */
     dev->info.is_mock = true;
+    dev->last_submit.priority = compute_queue_request().prio;
     dev->next_handle = 1u;
     dev->next_va = 0x0000000100000000ULL;
     dev->next_fence = 1u;
@@ -432,10 +444,7 @@ a740_kmd_dev_t *a740_kmd_open(void) {
     dev->info.num_compute_units = 6u;
     dev->info.is_mock = false;
 
-    /* Create dedicated compute submitqueue */
-    struct a740_drm_msm_submitqueue sq;
-    memset(&sq, 0, sizeof(sq));
-    sq.prio = 1u;
+    struct a740_drm_msm_submitqueue sq = compute_queue_request();
     if (kmd_escape(dev, A740_DRM_COMMAND_BASE + A740_DRM_MSM_SUBMITQUEUE_NEW, &sq, sizeof(sq)) == 0) {
         dev->submitqueue_id = sq.id;
     }
